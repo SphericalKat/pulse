@@ -65,11 +65,12 @@ pub fn summarize(events: [UsageEvent], filter: UsageFilter, group_by: GroupBy) -
         }
         let key = bucket_key(ev, group_by);
         let model_name = normalize_model_name(ev.model);
+        let ev_cost = clamp_cost_usd(ev.cost_usd);
         match index.get_cloned_str(key) {
             .Some(at) => {
-                accs[at].event_count = accs[at].event_count + 1;
+                accs[at].event_count = sat_add_u64(accs[at].event_count, 1u64);
                 accs[at].tokens = TokenCounts.add(accs[at].tokens, ev.tokens);
-                accs[at].cost_usd = accs[at].cost_usd + ev.cost_usd;
+                accs[at].cost_usd = add_cost_usd(accs[at].cost_usd, ev_cost);
                 let _ = accs[at].models.insert(model_name);
             },
             .None => {
@@ -80,15 +81,15 @@ pub fn summarize(events: [UsageEvent], filter: UsageFilter, group_by: GroupBy) -
                     key: key.clone(),
                     event_count: 1,
                     tokens: ev.tokens,
-                    cost_usd: ev.cost_usd,
+                    cost_usd: ev_cost,
                     models,
                 });
                 index.insert(move key, at);
             },
         }
         total_detail = TokenCounts.add(total_detail, ev.tokens);
-        total_events = total_events + 1;
-        total_cost = total_cost + ev.cost_usd;
+        total_events = sat_add_u64(total_events, 1u64);
+        total_cost = add_cost_usd(total_cost, ev_cost);
     }
     let rows = Vec.with_capacity(accs.len());
     for i in 0..accs.len() {

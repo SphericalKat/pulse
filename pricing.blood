@@ -19,11 +19,17 @@ pub fn normalize_model_name(raw: str) -> str {
     let slash: Option<u64> = try {
         .Some(std.text.rfind(s, "/")?)
     } catch {
-        std.NotFound { .. } => .None
+        std.NotFound { .. } => .None,
     };
     if slash is .Some(at) {
         s = s[at + 1..s.len()].clone();
     }
+
+    // Strip AWS Bedrock / dot-delimited provider prefixes.
+    s = strip_dot_provider_prefix(s);
+
+    // Strip a Bedrock version suffix like -v1:0 or -v2:0 before colon variants.
+    s = strip_bedrock_version_suffix(s);
 
     // Strip a variant suffix starting at '#' or ':'.
     let hash_at = std.text.find(s, "#") ?? s.len();
@@ -33,18 +39,25 @@ pub fn normalize_model_name(raw: str) -> str {
         s = s[0..cut].clone();
     }
 
-    if s.ends_with("-latest") {
-        s = s[0..s.len() - 7].clone();
-    }
-
-    // Strip trailing date suffixes: -YYYY-MM-DD, @YYYY-MM-DD, -YYYYMMDD, @YYYYMMDD.
-    let n = s.len();
-    if n > 11 && has_long_date_suffix(s, n) {
-        s = s[0..n - 11].clone();
-    }
-    n = s.len();
-    if n > 9 && has_compact_date_suffix(s, n) {
-        s = s[0..n - 9].clone();
+    // Strip -latest/:latest and trailing date suffixes in any order.
+    let changed = true;
+    while changed {
+        changed = false;
+        if s.ends_with("-latest") {
+            s = s[0..s.len() - 7].clone();
+            changed = true;
+        } else if s.ends_with(":latest") {
+            s = s[0..s.len() - 7].clone();
+            changed = true;
+        }
+        let n = s.len();
+        if n > 11 && has_long_date_suffix(s, n) {
+            s = s[0..n - 11].clone();
+            changed = true;
+        } else if n > 9 && has_compact_date_suffix(s, n) {
+            s = s[0..n - 9].clone();
+            changed = true;
+        }
     }
 
     if s.starts_with("claude-") && s.contains(".") {
@@ -80,13 +93,13 @@ pub fn lookup_pricing(raw_model: str) -> Option<ModelPricing> {
     }
 
     // OpenAI GPT, Codex, and o-series
-    if name.starts_with("gpt-5-mini") {
+    if name.starts_with("gpt-5-mini") || (name.starts_with("gpt-5") && name.contains("-mini")) {
         return .Some(mp(0.25, 2.0, 0.025, 0.25))
     }
-    if name.starts_with("gpt-5-nano") {
+    if name.starts_with("gpt-5-nano") || (name.starts_with("gpt-5") && name.contains("-nano")) {
         return .Some(mp(0.05, 0.4, 0.005, 0.05))
     }
-    if name.starts_with("gpt-5-pro") {
+    if name.starts_with("gpt-5-pro") || (name.starts_with("gpt-5") && name.contains("-pro")) {
         return .Some(mp(15.0, 120.0, 15.0, 15.0))
     }
     if name.starts_with("gpt-6") || minor_version_at_least(name, "gpt-5.", 2u64) {
@@ -151,7 +164,7 @@ pub fn lookup_pricing(raw_model: str) -> Option<ModelPricing> {
 pub fn compute_cost_usd(raw_model: str, tokens: TokenCounts, recorded_cost_usd: Option<f64>) -> f64 {
     if recorded_cost_usd is .Some(c) {
         if std.f64.is_finite(c) && c >= 0.0 {
-            return c
+            return clamp_cost_usd(c)
         }
     }
     match lookup_pricing(raw_model) {
@@ -160,7 +173,7 @@ pub fn compute_cost_usd(raw_model: str, tokens: TokenCounts, recorded_cost_usd: 
             let output_cost = tokens.output_tokens.to_f64() * p.output_per_m;
             let cache_read_cost = tokens.cache_read_tokens.to_f64() * p.cache_read_per_m;
             let cache_write_cost = tokens.cache_write_tokens.to_f64() * p.cache_write_per_m;
-            (input_cost + output_cost + cache_read_cost + cache_write_cost) / 1_000_000.0
+            clamp_cost_usd((input_cost + output_cost + cache_read_cost + cache_write_cost) / 1_000_000.0)
         }
         .None => 0.0,
     }
@@ -178,7 +191,15 @@ pub fn build_usage_event(
     let resolved_model = if model.len() > 0 { model } else { "unknown" };
     let resolved_project = if project.len() > 0 { project } else { "unknown" };
     let date = date_from_timestamp_ms(timestamp_ms);
-    let cost_usd = compute_cost_usd(resolved_model, tokens, recorded_cost_usd);
+    let bounded_recorded: Option<f64> = match recorded_cost_usd {
+        .Some(c) => if std.f64.is_finite(c) && c >= 0.0 {
+            .Some(clamp_cost_usd(c))
+        } else {
+            .None
+        },
+        .None => .None,
+    };
+    let cost_usd = compute_cost_usd(resolved_model, tokens, bounded_recorded);
     UsageEvent {
         harness,
         timestamp_ms,
@@ -187,7 +208,7 @@ pub fn build_usage_event(
         project: resolved_project,
         dedup_id,
         tokens,
-        recorded_cost_usd,
+        recorded_cost_usd: bounded_recorded,
         cost_usd,
     }
 }
@@ -245,4 +266,62 @@ priv fn minor_version_at_least(s: str, prefix: str, min_minor: u64) -> bool {
         i = i + 1;
     }
     val >= min_minor
+}
+
+priv fn strip_dot_provider_prefix(s: str) -> str {
+    let prefixes: Vec<str> = [
+        "us.anthropic.",
+        "eu.anthropic.",
+        "apac.anthropic.",
+        "anthropic.",
+        "openai.",
+        "google.",
+        "deepseek.",
+    ];
+    for i in 0..prefixes.len() {
+        let p = prefixes[i];
+        if s.starts_with(p) {
+            let rest = s[p.len()..s.len()].clone();
+            if rest.len() > 0 {
+                return rest
+            }
+        }
+    }
+    s.clone()
+}
+
+priv fn strip_bedrock_version_suffix(s: str) -> str {
+    let n = s.len();
+    let colon: Option<u64> = try {
+        .Some(std.text.rfind(s, ":")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    };
+    if colon is .Some(at) {
+        if at + 1 < n && has_digit_run(s, at + 1, n) {
+            let digit_start = scan_digits_back(s, at);
+            if digit_start < at
+                && digit_start >= 2
+                && s.byte(digit_start - 1) == 118
+                && s.byte(digit_start - 2) == 45 {
+                let trimmed = s[0..digit_start - 2].clone();
+                if trimmed.len() > 0 {
+                    return trimmed
+                }
+            }
+        }
+    }
+    s.clone()
+}
+
+priv fn scan_digits_back(s: str, from: u64) -> u64 {
+    let i = from;
+    while i > 0 {
+        let b = s.byte(i - 1);
+        if b < 48 || b > 57 {
+            break
+        }
+        i = i - 1;
+    }
+    i
 }

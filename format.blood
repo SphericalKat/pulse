@@ -16,7 +16,19 @@ pub fn format_tokens_human(n: u64) -> str {
         }
         return format_scaled_tenths(n, 1_000_000u64, "M")
     }
-    format_scaled_tenths(n, 1_000_000_000u64, "B")
+    if n < 1_000_000_000_000u64 {
+        if rounds_to_next_unit(n, 1_000_000_000u64) {
+            return format_scaled_tenths(n, 1_000_000_000_000u64, "T")
+        }
+        return format_scaled_tenths(n, 1_000_000_000u64, "B")
+    }
+    if n < 1_000_000_000_000_000u64 {
+        if rounds_to_next_unit(n, 1_000_000_000_000u64) {
+            return format_scaled_tenths(n, 1_000_000_000_000_000u64, "P")
+        }
+        return format_scaled_tenths(n, 1_000_000_000_000u64, "T")
+    }
+    format_scaled_tenths(n, 1_000_000_000_000_000u64, "P")
 }
 
 pub fn format_usd(amount: f64) -> str {
@@ -27,9 +39,19 @@ pub fn format_usd(amount: f64) -> str {
     if amount < 0.01 {
         let scaled = (amount * 10_000.0 + 0.5).to_u64();
         push_fixed_decimals(mut out, scaled, 4u64);
-    } else {
+    } else if amount < 1_000.0 {
         let scaled = (amount * 100.0 + 0.5).to_u64();
         push_fixed_decimals(mut out, scaled, 2u64);
+    } else if amount < 999_995.0 {
+        push_usd_scaled(mut out, amount, 1_000.0, "K");
+    } else if amount < 999_995_000.0 {
+        push_usd_scaled(mut out, amount, 1_000_000.0, "M");
+    } else if amount < 999_995_000_000.0 {
+        push_usd_scaled(mut out, amount, 1_000_000_000.0, "B");
+    } else if amount < 999_995_000_000_000.0 {
+        push_usd_scaled(mut out, amount, 1_000_000_000_000.0, "T");
+    } else {
+        push_usd_scientific(mut out, amount);
     }
     out
 }
@@ -118,6 +140,30 @@ priv fn format_scaled_tenths(n: u64, unit: u64, suffix: str) -> str {
     }
     out.push(suffix);
     out
+}
+
+priv fn push_usd_scaled(mut out: str, amount: f64, unit: f64, suffix: str) {
+    let scaled = amount / unit;
+    let cents = (scaled * 100.0 + 0.5).to_u64();
+    push_fixed_decimals(mut out, cents, 2u64);
+    out.push(suffix);
+}
+
+priv fn push_usd_scientific(mut out: str, amount: f64) {
+    let mantissa = amount;
+    let exp: u64 = 0;
+    while mantissa >= 10.0 && exp < 308u64 {
+        mantissa = mantissa / 10.0;
+        exp = exp + 1u64;
+    }
+    let cents = (mantissa * 100.0 + 0.5).to_u64();
+    if cents >= 1_000u64 {
+        cents = 100u64;
+        exp = exp + 1u64;
+    }
+    push_fixed_decimals(mut out, cents, 2u64);
+    out.push("e+");
+    std.text.push_u64(mut out, exp);
 }
 
 priv fn push_fixed_decimals(mut out: str, scaled: u64, decimals: u64) {

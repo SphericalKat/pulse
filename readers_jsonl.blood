@@ -203,14 +203,16 @@ priv fn parse_jsonl_line(
     mut state: StreamState,
     mut out: Vec<UsageEvent>,
 ) {
-    if line.len() == 0 {
+    let (start, end) = trim_json_ws(line);
+    if end <= start {
         return
     }
-    if !line_has_keyword(harness, line) {
+    let trimmed = line[start..end];
+    if !line_has_keyword(harness, trimmed) {
         return
     }
     try {
-        let c = std.json.Cursor.new(line);
+        let c = std.json.Cursor.new(trimmed);
         match harness {
             .Claude => parse_claude_line(c, path, mut out)?,
             .Codex => parse_codex_line(c, path, mut state, mut out)?,
@@ -371,7 +373,7 @@ priv fn parse_codex_line(
                 }
             }
             if !have_cum {
-                cum = state.cumulative_total + u.u64_or("total_tokens", 0)?;
+                cum = sat_add_u64(state.cumulative_total, u.u64_or("total_tokens", 0)?);
             }
             emit_codex_usage(c, path, u, cum, mut state, mut out)?;
             return
@@ -390,7 +392,7 @@ priv fn parse_codex_line(
             }
         }
         if !have_cum {
-            cum = state.cumulative_total + u.u64_or("total_tokens", 0)?;
+            cum = sat_add_u64(state.cumulative_total, u.u64_or("total_tokens", 0)?);
         }
         emit_codex_usage(c, path, u, cum, mut state, mut out)?;
     }
@@ -566,12 +568,32 @@ priv fn parse_dsh_line(
     out.push(move ev);
 }
 
+priv fn trim_json_ws(raw: [u8]) -> (u64, u64) {
+    let start: u64 = 0;
+    let end = raw.len();
+    while start < end && is_json_ws(raw[start]) {
+        start = start + 1;
+    }
+    while end > start && is_json_ws(raw[end - 1]) {
+        end = end - 1;
+    }
+    (start, end)
+}
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
 priv fn is_complete_json_object(raw: [u8]) -> bool {
-    if raw.len() == 0 || raw[raw.len() - 1] != '}' {
+    let (start, end) = trim_json_ws(raw);
+    if end <= start + 1 {
+        return false
+    }
+    if raw[start] != '{' || raw[end - 1] != '}' {
         return false
     }
     try {
-        let c = std.json.Cursor.new(raw);
+        let c = std.json.Cursor.new(raw[start..end]);
         c.skip_value()?;
         c.at_end()
     } catch {

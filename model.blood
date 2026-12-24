@@ -78,26 +78,67 @@ pub struct TokenCounts {
     pub reasoning_tokens: u64 = 0,
 }
 
+pub const MAX_COST_USD: f64 = 1_000_000_000_000.0;
+pub const MAX_TOTAL_COST_USD: f64 = 1_000_000_000_000_000_000.0;
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+pub fn clamp_cost_usd(c: f64) -> f64 {
+    if !std.f64.is_finite(c) || c <= 0.0 {
+        0.0
+    } else if c > MAX_COST_USD {
+        MAX_COST_USD
+    } else {
+        c
+    }
+}
+
+pub fn add_cost_usd(a: f64, b: f64) -> f64 {
+    let sum = a + b;
+    if !std.f64.is_finite(sum) || sum > MAX_TOTAL_COST_USD {
+        MAX_TOTAL_COST_USD
+    } else if sum < 0.0 {
+        0.0
+    } else {
+        sum
+    }
+}
+
 pub fn TokenCounts.zero() -> TokenCounts {
     TokenCounts {}
 }
 
 pub fn TokenCounts.total(t: TokenCounts) -> u64 {
-    t.input_tokens + t.output_tokens + t.cache_read_tokens + t.cache_write_tokens
+    sat_add_u64(
+        sat_add_u64(
+            sat_add_u64(t.input_tokens, t.output_tokens),
+            t.cache_read_tokens,
+        ),
+        t.cache_write_tokens,
+    )
 }
 
 pub fn TokenCounts.add(a: TokenCounts, b: TokenCounts) -> TokenCounts {
     TokenCounts {
-        input_tokens: a.input_tokens + b.input_tokens,
-        output_tokens: a.output_tokens + b.output_tokens,
-        cache_read_tokens: a.cache_read_tokens + b.cache_read_tokens,
-        cache_write_tokens: a.cache_write_tokens + b.cache_write_tokens,
-        reasoning_tokens: a.reasoning_tokens + b.reasoning_tokens,
+        input_tokens: sat_add_u64(a.input_tokens, b.input_tokens),
+        output_tokens: sat_add_u64(a.output_tokens, b.output_tokens),
+        cache_read_tokens: sat_add_u64(a.cache_read_tokens, b.cache_read_tokens),
+        cache_write_tokens: sat_add_u64(a.cache_write_tokens, b.cache_write_tokens),
+        reasoning_tokens: sat_add_u64(a.reasoning_tokens, b.reasoning_tokens),
     }
 }
 
 pub fn TokenCounts.cache_hit_pct(t: TokenCounts) -> f64 {
-    let prompt_total = t.input_tokens + t.cache_read_tokens + t.cache_write_tokens;
+    let prompt_total = sat_add_u64(
+        sat_add_u64(t.input_tokens, t.cache_read_tokens),
+        t.cache_write_tokens,
+    );
     if prompt_total == 0 {
         0.0
     } else {

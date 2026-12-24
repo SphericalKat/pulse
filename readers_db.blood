@@ -9,24 +9,98 @@ pub fn read_opencode_db(db_path: str, mut out: Vec<UsageEvent>) needs { std.sys.
     if !exists {
         return
     }
+    let wal_path = "${db_path}-wal";
     let shm_path = "${db_path}-shm";
-    let shm_exists = try {
-        std.sys.Fs.exists(shm_path)?
-    } catch {
-        std.sys.IoError { .. } => false,
-    };
-    let allow_shm = if shm_exists { shm_path } else { "" };
-    provide { ReadOnlyDbFs(allow_shm) } {
-        read_opencode_db_file(db_path, mut out);
+    let attempt: u64 = 0;
+    let done = false;
+    while attempt < 5u64 && !done {
+        attempt = attempt + 1;
+        let before_main = stat_opt(db_path);
+        let before_wal = stat_opt(wal_path);
+        let before_shm = stat_opt(shm_path);
+        let db_bytes = read_opt(db_path);
+        let wal_bytes: Option<Vec<u8>> = match before_wal {
+            .Some(_) => read_opt(wal_path),
+            .None => .None,
+        };
+        let shm_bytes: Option<Vec<u8>> = match before_shm {
+            .Some(_) => read_opt(shm_path),
+            .None => .None,
+        };
+        let after_main = stat_opt(db_path);
+        let after_wal = stat_opt(wal_path);
+        let after_shm = stat_opt(shm_path);
+        let consistent = same_stat(before_main, after_main)
+            && same_stat(before_wal, after_wal)
+            && same_stat(before_shm, after_shm);
+        let last_try = attempt >= 5u64;
+        if consistent || last_try {
+            if db_bytes is .Some(bytes) {
+                let had_wal = wal_bytes is .Some(_);
+                provide { std.sys.MemFs } {
+                    let staged = try {
+                        std.sys.Fs.write("/opencode.db", bytes)?;
+                        match wal_bytes {
+                            .Some(b) => {
+                                std.sys.Fs.write("/opencode.db-wal", b)?;
+                            },
+                            .None => (),
+                        }
+                        match shm_bytes {
+                            .Some(b) => {
+                                std.sys.Fs.write("/opencode.db-shm", b)?;
+                            },
+                            .None => (),
+                        }
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    };
+                    if staged {
+                        read_opencode_db_file("/opencode.db", had_wal, mut out);
+                    }
+                };
+                done = true;
+            } else if last_try {
+                return
+            }
+        }
     }
 }
 
-priv fn read_opencode_db_file(db_path: str, mut out: Vec<UsageEvent>) needs { std.sys.Fs } {
+priv fn stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn read_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn same_stat(a: Option<std.sys.Stat>, b: Option<std.sys.Stat>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x.len == y.len && x.modified.ns == y.modified.ns,
+        _ => false,
+    }
+}
+
+priv fn read_opencode_db_file(db_path: str, had_wal: bool, mut out: Vec<UsageEvent>) needs { std.sys.Fs } {
     let db = try {
         bsqlite.Database.open(db_path)?
     } catch {
         e => {
             let _ = e;
+            if had_wal {
+                return
+            }
             let bytes = try {
                 std.sys.Fs.read(db_path)?
             } catch {
@@ -421,56 +495,4 @@ priv fn cell_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
         }
     }
     0.0
-}
-
-priv layer ReadOnlyDbFs(allow_shm: str): std.sys.Fs needs { std.sys.Fs } {
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        match how {
-            .Read | .ReadNonBlock | .ReadNonBlockNoFollow => std.sys.Fs.open(path, how)?,
-            .ReadWrite => if allow_shm.len() > 0 && path == allow_shm {
-                std.sys.Fs.open(path, how)?
-            } else {
-                fail std.sys.IoError { kind: .Denied, path: path.clone() }
-            },
-            _ => fail std.sys.IoError { kind: .Denied, path: path.clone() },
-        }
-    }
-    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
-        match how {
-            .Read | .ReadNonBlock | .ReadNonBlockNoFollow => std.sys.Fs.open_mode_os(path, how, mode)?,
-            .ReadWrite => if allow_shm.len() > 0 && path.to_str_lossy() == allow_shm {
-                std.sys.Fs.open_mode_os(path, how, mode)?
-            } else {
-                fail std.sys.IoError { kind: .Denied, path: path.to_str_lossy() }
-            },
-            _ => fail std.sys.IoError { kind: .Denied, path: path.to_str_lossy() },
-        }
-    }
-    fn write(path: str, _bytes: Vec<u8>) fails { std.sys.IoError } {
-        fail std.sys.IoError { kind: .Denied, path: path.clone() }
-    }
-    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
-        if allow_shm.len() > 0 {
-            std.sys.Fs.write_all(fd, bytes)?
-        } else {
-            fail std.sys.IoError { kind: .Denied, path: "" }
-        }
-    }
-    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
-        if allow_shm.len() > 0 {
-            std.sys.Fs.write_at(fd, at, bytes)?
-        } else {
-            fail std.sys.IoError { kind: .Denied, path: "" }
-        }
-    }
-    fn remove(path: str) fails { std.sys.IoError } {
-        fail std.sys.IoError { kind: .Denied, path: path.clone() }
-    }
-    fn rename(r#from: str, _to: str) fails { std.sys.IoError } {
-        fail std.sys.IoError { kind: .Denied, path: r#from.clone() }
-    }
-    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } {
-        fail std.sys.IoError { kind: .Denied, path: "" }
-    }
-    ..
 }
