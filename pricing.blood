@@ -50,6 +50,9 @@ pub fn normalize_model_name(raw: str) -> str {
     if s.starts_with("claude-") && s.contains(".") {
         s = std.text.replace(s, ".", "-");
     }
+    if s.len() == 0 {
+        return "unknown"
+    }
     s
 }
 
@@ -147,7 +150,7 @@ pub fn lookup_pricing(raw_model: str) -> Option<ModelPricing> {
 
 pub fn compute_cost_usd(raw_model: str, tokens: TokenCounts, recorded_cost_usd: Option<f64>) -> f64 {
     if recorded_cost_usd is .Some(c) {
-        if c >= 0.0 {
+        if std.f64.is_finite(c) && c >= 0.0 {
             return c
         }
     }
@@ -193,16 +196,6 @@ priv fn mp(input_per_m: f64, output_per_m: f64, cache_read_per_m: f64, cache_wri
     ModelPricing { input_per_m, output_per_m, cache_read_per_m, cache_write_per_m }
 }
 
-priv fn has_digit_run(s: str, from: u64, to: u64) -> bool {
-    for i in from..to {
-        let b = s.byte(i);
-        if b < 48 || b > 57 {
-            return false
-        }
-    }
-    true
-}
-
 priv fn has_long_date_suffix(s: str, n: u64) -> bool {
     let sep = s.byte(n - 11);
     (sep == 45 || sep == 64)
@@ -216,6 +209,16 @@ priv fn has_long_date_suffix(s: str, n: u64) -> bool {
 priv fn has_compact_date_suffix(s: str, n: u64) -> bool {
     let sep = s.byte(n - 9);
     (sep == 45 || sep == 64) && has_digit_run(s, n - 8, n)
+}
+
+priv fn has_digit_run(s: str, from: u64, to: u64) -> bool {
+    for i in from..to {
+        let b = s.byte(i);
+        if b < 48 || b > 57 {
+            return false
+        }
+    }
+    true
 }
 
 priv fn minor_version_at_least(s: str, prefix: str, min_minor: u64) -> bool {

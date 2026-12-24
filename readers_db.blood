@@ -15,11 +15,8 @@ pub fn read_opencode_db(db_path: str, mut out: Vec<UsageEvent>) needs { std.sys.
     } catch {
         std.sys.IoError { .. } => false,
     };
-    if shm_exists {
-        read_opencode_db_file(db_path, mut out);
-        return
-    }
-    provide { NoCreateFs } {
+    let allow_shm = if shm_exists { shm_path } else { "" };
+    provide { ReadOnlyDbFs(allow_shm) } {
         read_opencode_db_file(db_path, mut out);
     }
 }
@@ -87,108 +84,6 @@ priv fn load_tables(mut db: bsqlite.Database) -> Map<str, str> needs { std.sys.F
         }
     }
     tables
-}
-
-priv fn cell_text(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
-    if rs.cell(row, col) is .Some(v) {
-        match v {
-            .Text(bs) => return std.text.from_utf8_lossy(bs.view_of()),
-            .Blob(bs) => return std.text.from_utf8_lossy(bs.view_of()),
-            _ => return "",
-        }
-    }
-    ""
-}
-
-priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
-    if rs.cell(row, col) is .Some(v) {
-        if v.as_i64() is .Some(n) {
-            return n
-        }
-        if v.as_f64() is .Some(f) {
-            return f.to_i64()
-        }
-    }
-    0
-}
-
-priv fn cell_u64(rs: bsqlite.RowSet, row: u64, col: u64) -> u64 {
-    let n = cell_i64(rs, row, col);
-    if n > 0 { n.to_u64() } else { 0 }
-}
-
-priv fn cell_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
-    if rs.cell(row, col) is .Some(v) {
-        if v.as_f64() is .Some(f) {
-            return f
-        }
-        if v.as_i64() is .Some(n) {
-            return n.to_f64()
-        }
-    }
-    0.0
-}
-
-priv fn cursor_of(s: str) -> std.json.Cursor {
-    let raw: [u8] = s;
-    std.json.Cursor.new(raw)
-}
-
-priv fn parse_model_text(raw: str) -> str {
-    let trimmed = std.text.trim(raw);
-    if trimmed.len() == 0 {
-        return ""
-    }
-    if trimmed.byte(0) == '{' {
-        let c = cursor_of(trimmed);
-        let id = try {
-            c.str_or("id", "")?
-        } catch {
-            std.json.Bad { .. } => return "",
-        };
-        if id.len() > 0 {
-            return id
-        }
-        let mid = try {
-            c.str_or("modelID", "")?
-        } catch {
-            std.json.Bad { .. } => return "",
-        };
-        if mid.len() > 0 {
-            return mid
-        }
-        return ""
-    }
-    trimmed.clone()
-}
-
-priv fn parse_opencode_tokens(tokens_c: std.json.Cursor) -> TokenCounts fails { std.json.Bad } {
-    let input = tokens_c.u64_or("input", 0)?;
-    let output = tokens_c.u64_or("output", 0)?;
-    let reasoning = tokens_c.u64_or("reasoning", 0)?;
-    let cache_read = match tokens_c.opt_field("cache")? {
-        .Some(cache) => cache.u64_or("read", 0)?,
-        .None => 0,
-    };
-    let cache_write = match tokens_c.opt_field("cache")? {
-        .Some(cache) => cache.u64_or("write", 0)?,
-        .None => 0,
-    };
-    TokenCounts {
-        input_tokens: input,
-        output_tokens: output,
-        cache_read_tokens: cache_read,
-        cache_write_tokens: cache_write,
-        reasoning_tokens: reasoning,
-    }
-}
-
-priv fn tokens_empty(t: TokenCounts) -> bool {
-    t.input_tokens == 0
-        && t.output_tokens == 0
-        && t.reasoning_tokens == 0
-        && t.cache_read_tokens == 0
-        && t.cache_write_tokens == 0
 }
 
 priv fn read_session_rollup(
@@ -304,53 +199,6 @@ priv fn parse_opencode_message_cursor(
     out.push(move ev);
 }
 
-priv fn opencode_message_model(c: std.json.Cursor) -> str fails { std.json.Bad } {
-    if (c.opt_field("model")?) is .Some(m) {
-        match m.kind()? {
-            .Object => {
-                let id = m.str_or("id", "")?;
-                if id.len() > 0 {
-                    return id
-                }
-                let mid = m.str_or("modelID", "")?;
-                if mid.len() > 0 {
-                    return mid
-                }
-            },
-            .Str => {
-                let s = m.as_str()?;
-                if s.len() > 0 {
-                    return s
-                }
-            },
-            _ => (),
-        }
-    }
-    c.str_or("modelID", "")?
-}
-
-priv fn opencode_message_timestamp(
-    c: std.json.Cursor,
-    row_updated: i64,
-    row_created: i64,
-) -> i64 fails { std.json.Bad } {
-    if (c.opt_field("time")?) is .Some(t) {
-        if (t.opt_field("completed")?) is .Some(done) {
-            let ms = cursor_timestamp_ms(done)?;
-            if ms > 0 {
-                return ms
-            }
-        }
-        if (t.opt_field("created")?) is .Some(created) {
-            let ms = cursor_timestamp_ms(created)?;
-            if ms > 0 {
-                return ms
-            }
-        }
-    }
-    if row_updated > 0 { row_updated } else { row_created }
-}
-
 priv fn read_legacy_messages(
     mut db: bsqlite.Database,
     mut seen: Set<str>,
@@ -404,11 +252,6 @@ priv fn parse_legacy_message_cursor(
     row_created: i64,
     mut out: Vec<UsageEvent>,
 ) fails { std.json.Bad } {
-    let role = c.str_or("role", "")?;
-    let has_tokens = (c.opt_field("tokens")?) is .Some;
-    if role != "assistant" && !has_tokens {
-        return
-    }
     let .Some(tokens_c) = c.opt_field("tokens")? else { return };
     let tokens = parse_opencode_tokens(tokens_c)?;
     if tokens_empty(tokens) {
@@ -435,27 +278,190 @@ priv fn legacy_message_model(c: std.json.Cursor) -> str fails { std.json.Bad } {
     opencode_message_model(c)?
 }
 
-priv layer NoCreateFs: std.sys.Fs needs { std.sys.Fs } {
+priv fn opencode_message_model(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if (c.opt_field("model")?) is .Some(m) {
+        match m.kind()? {
+            .Object => {
+                let id = m.str_or("id", "")?;
+                if id.len() > 0 {
+                    return id
+                }
+                let mid = m.str_or("modelID", "")?;
+                if mid.len() > 0 {
+                    return mid
+                }
+            },
+            .Str => {
+                let s = m.as_str()?;
+                if s.len() > 0 {
+                    return s
+                }
+            },
+            _ => (),
+        }
+    }
+    c.str_or("modelID", "")?
+}
+
+priv fn opencode_message_timestamp(
+    c: std.json.Cursor,
+    row_updated: i64,
+    row_created: i64,
+) -> i64 fails { std.json.Bad } {
+    if (c.opt_field("time")?) is .Some(t) {
+        if (t.opt_field("completed")?) is .Some(done) {
+            let ms = cursor_timestamp_ms(done)?;
+            if ms > 0 {
+                return ms
+            }
+        }
+        if (t.opt_field("created")?) is .Some(created) {
+            let ms = cursor_timestamp_ms(created)?;
+            if ms > 0 {
+                return ms
+            }
+        }
+    }
+    if row_updated > 0 { row_updated } else { row_created }
+}
+
+priv fn parse_model_text(raw: str) -> str {
+    let trimmed = std.text.trim(raw);
+    if trimmed.len() == 0 {
+        return ""
+    }
+    if trimmed.byte(0) == '{' {
+        let c = cursor_of(trimmed);
+        let id = try {
+            c.str_or("id", "")?
+        } catch {
+            std.json.Bad { .. } => return "",
+        };
+        if id.len() > 0 {
+            return id
+        }
+        let mid = try {
+            c.str_or("modelID", "")?
+        } catch {
+            std.json.Bad { .. } => return "",
+        };
+        if mid.len() > 0 {
+            return mid
+        }
+        return ""
+    }
+    trimmed.clone()
+}
+
+priv fn parse_opencode_tokens(tokens_c: std.json.Cursor) -> TokenCounts fails { std.json.Bad } {
+    let input = tokens_c.u64_or("input", 0)?;
+    let output = tokens_c.u64_or("output", 0)?;
+    let reasoning = tokens_c.u64_or("reasoning", 0)?;
+    let (cache_read, cache_write) = match tokens_c.opt_field("cache")? {
+        .Some(cache) => (cache.u64_or("read", 0)?, cache.u64_or("write", 0)?),
+        .None => (0u64, 0u64),
+    };
+    TokenCounts {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        reasoning_tokens: reasoning,
+    }
+}
+
+priv fn tokens_empty(t: TokenCounts) -> bool {
+    t.input_tokens == 0
+        && t.output_tokens == 0
+        && t.reasoning_tokens == 0
+        && t.cache_read_tokens == 0
+        && t.cache_write_tokens == 0
+}
+
+priv fn cursor_of(s: str) -> std.json.Cursor {
+    let raw: [u8] = s;
+    std.json.Cursor.new(raw)
+}
+
+priv fn cell_text(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if rs.cell(row, col) is .Some(v) {
+        match v {
+            .Text(bs) => return std.text.from_utf8_lossy(bs.view_of()),
+            .Blob(bs) => return std.text.from_utf8_lossy(bs.view_of()),
+            _ => return "",
+        }
+    }
+    ""
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    if rs.cell(row, col) is .Some(v) {
+        if v.as_i64() is .Some(n) {
+            return n
+        }
+        if v.as_f64() is .Some(f) {
+            return f.to_i64()
+        }
+    }
+    0
+}
+
+priv fn cell_u64(rs: bsqlite.RowSet, row: u64, col: u64) -> u64 {
+    let n = cell_i64(rs, row, col);
+    if n > 0 { n.to_u64() } else { 0 }
+}
+
+priv fn cell_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+    if rs.cell(row, col) is .Some(v) {
+        if v.as_f64() is .Some(f) {
+            return f
+        }
+        if v.as_i64() is .Some(n) {
+            return n.to_f64()
+        }
+    }
+    0.0
+}
+
+priv layer ReadOnlyDbFs(allow_shm: str): std.sys.Fs needs { std.sys.Fs } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         match how {
             .Read | .ReadNonBlock | .ReadNonBlockNoFollow => std.sys.Fs.open(path, how)?,
+            .ReadWrite => if allow_shm.len() > 0 && path == allow_shm {
+                std.sys.Fs.open(path, how)?
+            } else {
+                fail std.sys.IoError { kind: .Denied, path: path.clone() }
+            },
             _ => fail std.sys.IoError { kind: .Denied, path: path.clone() },
         }
     }
     fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
         match how {
             .Read | .ReadNonBlock | .ReadNonBlockNoFollow => std.sys.Fs.open_mode_os(path, how, mode)?,
+            .ReadWrite => if allow_shm.len() > 0 && path.to_str_lossy() == allow_shm {
+                std.sys.Fs.open_mode_os(path, how, mode)?
+            } else {
+                fail std.sys.IoError { kind: .Denied, path: path.to_str_lossy() }
+            },
             _ => fail std.sys.IoError { kind: .Denied, path: path.to_str_lossy() },
         }
     }
     fn write(path: str, _bytes: Vec<u8>) fails { std.sys.IoError } {
         fail std.sys.IoError { kind: .Denied, path: path.clone() }
     }
-    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } {
-        fail std.sys.IoError { kind: .Denied, path: "" }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if allow_shm.len() > 0 {
+            std.sys.Fs.write_all(fd, bytes)?
+        } else {
+            fail std.sys.IoError { kind: .Denied, path: "" }
+        }
     }
-    fn write_at(_fd: std.os.Fd, _at: u64, _bytes: [u8]) -> u64 fails { std.sys.IoError } {
-        fail std.sys.IoError { kind: .Denied, path: "" }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if allow_shm.len() > 0 {
+            std.sys.Fs.write_at(fd, at, bytes)?
+        } else {
+            fail std.sys.IoError { kind: .Denied, path: "" }
+        }
     }
     fn remove(path: str) fails { std.sys.IoError } {
         fail std.sys.IoError { kind: .Denied, path: path.clone() }

@@ -208,15 +208,6 @@ priv fn max_row_tokens(summary: UsageSummary) -> u64 {
     best
 }
 
-priv fn sanitize_cell(text: str) -> str {
-    if !terminal.has_term_hazard(text) {
-        return text.clone()
-    }
-    let buf = std.bytes.Bytes.with_capacity(text.len());
-    terminal.push_sanitized(mut buf, text, false);
-    std.bytes.Bytes.into_str_lossy(move buf)
-}
-
 priv fn row_cells(row: BucketRow, max_cost: f64, max_tokens: u64) -> Vec<str> {
     let cells = Vec.with_capacity<str>(10u64);
     cells.push(sanitize_cell(row.key));
@@ -235,6 +226,15 @@ priv fn row_cells(row: BucketRow, max_cost: f64, max_tokens: u64) -> Vec<str> {
     };
     cells.push(move bar);
     cells
+}
+
+priv fn sanitize_cell(text: str) -> str {
+    if !terminal.has_term_hazard(text) {
+        return text.clone()
+    }
+    let buf = std.bytes.Bytes.with_capacity(text.len());
+    terminal.push_sanitized(mut buf, text, false);
+    std.bytes.Bytes.into_str_lossy(move buf)
 }
 
 priv fn total_row_cells(summary: UsageSummary, max_cost: f64) -> Vec<str> {

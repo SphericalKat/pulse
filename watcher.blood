@@ -330,6 +330,20 @@ priv fn scan_item(item: ScanItem) -> ScannedFile needs { std.sys.Fs } {
     }
 }
 
+priv fn harness_for_path(store: UsageStore, path: str) -> Option<HarnessKind> {
+    for i in 0..store.roots.len() {
+        let root = store.roots[i];
+        if root.is_sqlite_db {
+            if is_db_or_wal(path, root.path) {
+                return .Some(root.harness)
+            }
+        } else if is_under_root(path, root.path) {
+            return .Some(root.harness)
+        }
+    }
+    .None
+}
+
 priv fn is_under_root(path: str, root_path: str) -> bool {
     if path.len() <= root_path.len() {
         return false
@@ -346,20 +360,6 @@ priv fn is_db_or_wal(path: str, db_path: str) -> bool {
         return true
     }
     path.len() == db_path.len() + 4 && path.starts_with(db_path) && path.ends_with("-wal")
-}
-
-priv fn harness_for_path(store: UsageStore, path: str) -> Option<HarnessKind> {
-    for i in 0..store.roots.len() {
-        let root = store.roots[i];
-        if root.is_sqlite_db {
-            if is_db_or_wal(path, root.path) {
-                return .Some(root.harness)
-            }
-        } else if is_under_root(path, root.path) {
-            return .Some(root.harness)
-        }
-    }
-    .None
 }
 
 priv fn apply_file_change(

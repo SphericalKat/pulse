@@ -71,24 +71,13 @@ pub fn draw_dashboard(s: DashboardState, mut v: tui.View<TuiMsg>) {
         tui.kit.tabs(mut v, "tabs", tab_items(), active_tab_index(s.active_tab));
         v.box_keyed("body", width: .Fill, height: .Fill) { v =>
             let tab = s.active_tab;
+            let selected = s.selected_row;
             match tab {
                 .Overview => draw_overview(s, mut v),
-                .Daily => {
-                    let selected = s.selected_row;
-                    draw_table(s.daily, selected, "Date", mut v);
-                },
-                .Models => {
-                    let selected = s.selected_row;
-                    draw_table(s.models, selected, "Model", mut v);
-                },
-                .Projects => {
-                    let selected = s.selected_row;
-                    draw_table(s.projects, selected, "Project", mut v);
-                },
-                .Harnesses => {
-                    let selected = s.selected_row;
-                    draw_table(s.harnesses, selected, "Harness", mut v);
-                },
+                .Daily => draw_table(s.daily, selected, "Date", mut v),
+                .Models => draw_table(s.models, selected, "Model", mut v),
+                .Projects => draw_table(s.projects, selected, "Project", mut v),
+                .Harnesses => draw_table(s.harnesses, selected, "Harness", mut v),
             }
         }
         tui.kit.key_hints(mut v, "hints", key_hints());
@@ -338,10 +327,10 @@ priv fn draw_overview(s: DashboardState, mut v: tui.View<TuiMsg>) {
         }
         v.row_keyed("lists", width: .Fill, height: .Fill, gap: 1) { v =>
             tui.kit.panel(mut v, "top_models", "Top Models", width: .Fill, height: .Fill) { v =>
-                draw_top_models(s.models, mut v);
+                draw_compact_rows(s.models, mut v);
             }
             tui.kit.panel(mut v, "recent_days", "Recent Days", width: .Fill, height: .Fill) { v =>
-                draw_recent_days(s.daily, mut v);
+                draw_compact_rows(s.daily, mut v);
             }
         }
     }
@@ -355,7 +344,7 @@ priv fn draw_card(key: str, title: str, value: str, mut v: tui.View<TuiMsg>) {
     }
 }
 
-priv fn draw_top_models(summary: UsageSummary, mut v: tui.View<TuiMsg>) {
+priv fn draw_compact_rows(summary: UsageSummary, mut v: tui.View<TuiMsg>) {
     let th = v.theme();
     let count = if summary.rows.len() > 8u64 { 8u64 } else { summary.rows.len() };
     if count == 0u64 {
@@ -372,41 +361,12 @@ priv fn draw_top_models(summary: UsageSummary, mut v: tui.View<TuiMsg>) {
             }
         }
     }
-}
-
-priv fn draw_recent_days(summary: UsageSummary, mut v: tui.View<TuiMsg>) {
-    let th = v.theme();
-    let count = if summary.rows.len() > 8u64 { 8u64 } else { summary.rows.len() };
-    if count == 0u64 {
-        v.text("No usage events yet.", foreground: th.quiet.foreground, dim: true);
-        return
-    }
-    for i in 0..count {
-        let row = summary.rows[i];
-        v.indexed(i) { v =>
-            v.row_keyed("line", width: .Fill, height: .fixed(1), gap: 1) { v =>
-                v.text_untrusted(row.key, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
-                v.text(format_tokens_human(row.total_tokens), width: .fixed(8), height: .fixed(1), align: .End, foreground: th.quiet.foreground)
-                v.text(format_usd(row.cost_usd), width: .fixed(10), height: .fixed(1), align: .End, foreground: th.accent.foreground)
-            }
-        }
-    }
-}
-
-priv fn table_max_tokens(summary: UsageSummary) -> u64 {
-    let best = 0u64;
-    for i in 0..summary.rows.len() {
-        let t = summary.rows[i].total_tokens;
-        if t > best {
-            best = t;
-        }
-    }
-    best
 }
 
 priv fn draw_table(summary: UsageSummary, selected_row: u64, label_header: str, mut v: tui.View<TuiMsg>) {
     let th = v.theme();
-    let max_tokens = table_max_tokens(summary);
+    let max_cost = max_row_cost(summary);
+    let max_tokens = max_row_tokens(summary);
     let visible = if v.height() > 8u16 { (v.height() - 8u16).to_u64() } else { 4u64 };
     let offset = if selected_row >= visible { selected_row - visible + 1u64 } else { 0u64 };
     v.col_keyed("table", width: .Fill, height: .Fill) { v =>
@@ -426,6 +386,11 @@ priv fn draw_table(summary: UsageSummary, selected_row: u64, label_header: str, 
                     let row = summary.rows[i];
                     let is_sel = i == selected_row;
                     let row_bg = if is_sel { th.selected } else { tui.Color.default() };
+                    let bar = if max_cost > 0.0 {
+                        format_bar(row.cost_usd, max_cost, 10u64)
+                    } else {
+                        format_bar(row.total_tokens.to_f64(), max_tokens.to_f64(), 10u64)
+                    };
                     v.indexed(i) { v =>
                         v.row_keyed("row", width: .Fill, height: .fixed(1), gap: 2, background: row_bg) { v =>
                             v.text_untrusted(row.key, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
@@ -433,7 +398,7 @@ priv fn draw_table(summary: UsageSummary, selected_row: u64, label_header: str, 
                             v.text(format_tokens_human(row.total_tokens), width: .fixed(8), height: .fixed(1), align: .End, foreground: th.text.foreground)
                             v.text(format_pct(row.cache_hit_pct), width: .fixed(7), height: .fixed(1), align: .End, foreground: th.text.foreground)
                             v.text(format_usd(row.cost_usd), width: .fixed(10), height: .fixed(1), align: .End, foreground: th.accent.foreground)
-                            v.text(format_bar(row.total_tokens.to_f64(), max_tokens.to_f64(), 10u64), width: .fixed(10), height: .fixed(1), foreground: th.accent.foreground)
+                            v.text(bar, width: .fixed(10), height: .fixed(1), foreground: th.accent.foreground)
                         }
                     }
                 }

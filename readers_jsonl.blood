@@ -102,7 +102,7 @@ pub fn read_jsonl_file_from(
             pending.consume(consumed);
         }
     }
-    if pos >= size && pending.len() > 0 && pending.byte(pending.len() - 1) == '}' {
+    if pos >= size && is_complete_json_object(pending.view_of()) {
         let tail = parse_jsonl_chunk(harness, path, pending.view_of(), true, mut state, mut out);
         if tail <= pending.len() {
             committed = pos;
@@ -159,6 +159,9 @@ pub fn read_zstd_jsonl_file(
     path: str,
     mut out: Vec<UsageEvent>,
 ) needs { std.sys.Fs } {
+    if harness == .Claude && is_claude_probe_path(path) {
+        return
+    }
     let bytes = try {
         std.sys.Fs.read(path)?
     } catch {
@@ -220,11 +223,6 @@ priv fn parse_jsonl_line(
     }
 }
 
-priv fn bytes_has(haystack: [u8], needle: str) -> bool {
-    let nb: [u8] = needle;
-    std.bytes.find(haystack, 0, haystack.len(), nb) < haystack.len()
-}
-
 priv fn line_has_keyword(harness: HarnessKind, line: [u8]) -> bool {
     match harness {
         .Claude => bytes_has(line, "\"usage\""),
@@ -242,46 +240,6 @@ priv fn line_has_keyword(harness: HarnessKind, line: [u8]) -> bool {
             || bytes_has(line, "\"request/context\""),
         .OpenCode => false,
     }
-}
-
-priv fn cursor_timestamp_ms(field: std.json.Cursor) -> i64 fails { std.json.Bad } {
-    match field.kind()? {
-        .Str => {
-            let ms: i64 = parse_timestamp_ms(field.as_str()?) ?? 0i64;
-            ms
-        },
-        .Number => field.as_f64()?.to_i64(),
-        _ => 0,
-    }
-}
-
-priv fn top_timestamp_ms(c: std.json.Cursor) -> i64 fails { std.json.Bad } {
-    match c.opt_field("timestamp")? {
-        .Some(t) => cursor_timestamp_ms(t)?,
-        .None => 0,
-    }
-}
-
-priv fn parent_dir_name(path: str) -> str {
-    let end = path.len();
-    if end == 0 {
-        return ""
-    }
-    let slash: u64 = try {
-        std.text.rfind(path, "/")?
-    } catch {
-        std.NotFound { .. } => return "",
-    };
-    if slash == 0 {
-        return ""
-    }
-    let parent = path[0..slash];
-    let prev: u64 = try {
-        std.text.rfind(parent, "/")?
-    } catch {
-        std.NotFound { .. } => return parent.clone(),
-    };
-    parent[prev + 1..slash].clone()
 }
 
 priv fn parse_claude_line(
@@ -575,7 +533,8 @@ priv fn parse_dsh_line(
     let output_tokens = usage.u64_or("outputTokens", 0)?;
     let cache_read_tokens = usage.u64_or("cacheReadTokens", 0)?;
     let cache_write_tokens = usage.u64_or("cacheWriteTokens", 0)?;
-    let model = match data.opt_field("message")? {
+    let msg_opt = data.opt_field("message")?;
+    let model = match msg_opt {
         .Some(msg) => {
             let src_model = match msg.opt_field("source")? {
                 .Some(src) => src.str_or("model", "")?,
@@ -590,7 +549,7 @@ priv fn parse_dsh_line(
         .None => top_timestamp_ms(c)?,
     };
     let seq = c.u64_or("seq", 0)?;
-    let msg_id = match data.opt_field("message")? {
+    let msg_id = match msg_opt {
         .Some(msg) => msg.str_or("id", "")?,
         .None => "",
     };
@@ -605,4 +564,65 @@ priv fn parse_dsh_line(
     };
     let ev = build_usage_event(.Dsh, ts, move model, move project, move dedup, tokens, .None);
     out.push(move ev);
+}
+
+priv fn is_complete_json_object(raw: [u8]) -> bool {
+    if raw.len() == 0 || raw[raw.len() - 1] != '}' {
+        return false
+    }
+    try {
+        let c = std.json.Cursor.new(raw);
+        c.skip_value()?;
+        c.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn bytes_has(haystack: [u8], needle: str) -> bool {
+    let nb: [u8] = needle;
+    std.bytes.find(haystack, 0, haystack.len(), nb) < haystack.len()
+}
+
+priv fn top_timestamp_ms(c: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    match c.opt_field("timestamp")? {
+        .Some(t) => cursor_timestamp_ms(t)?,
+        .None => 0,
+    }
+}
+
+priv fn cursor_timestamp_ms(field: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    match field.kind()? {
+        .Str => {
+            let ms: i64 = parse_timestamp_ms(field.as_str()?) ?? 0i64;
+            ms
+        },
+        .Number => {
+            let n = field.as_f64()?.to_i64();
+            if n > 0 && n < 100_000_000_000 { n * 1000 } else { n }
+        },
+        _ => 0,
+    }
+}
+
+priv fn parent_dir_name(path: str) -> str {
+    let end = path.len();
+    if end == 0 {
+        return ""
+    }
+    let slash: u64 = try {
+        std.text.rfind(path, "/")?
+    } catch {
+        std.NotFound { .. } => return "",
+    };
+    if slash == 0 {
+        return ""
+    }
+    let parent = path[0..slash];
+    let prev: u64 = try {
+        std.text.rfind(parent, "/")?
+    } catch {
+        std.NotFound { .. } => return parent.clone(),
+    };
+    parent[prev + 1..slash].clone()
 }
