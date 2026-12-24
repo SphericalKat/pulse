@@ -196,9 +196,14 @@ test "format helpers render tokens, dollars, percent, bars, tables, and json" {
     assert format_tokens_human(0u64) == "0"
     assert format_tokens_human(842u64) == "842"
     assert format_tokens_human(1_450u64) == "1.5K"
+    assert format_tokens_human(2_950u64) == "3K"
     assert format_tokens_human(420_000u64) == "420K"
+    assert format_tokens_human(999_949u64) == "999.9K"
+    assert format_tokens_human(999_950u64) == "1M"
     assert format_tokens_human(1_400_000u64) == "1.4M"
+    assert format_tokens_human(2_960_000u64) == "3M"
     assert format_tokens_human(12_000_000u64) == "12M"
+    assert format_tokens_human(999_950_000u64) == "1B"
     assert format_tokens_human(2_500_000_000u64) == "2.5B"
 
     assert format_usd(0.0) == "$$0.00"
@@ -236,7 +241,45 @@ test "format helpers render tokens, dollars, percent, bars, tables, and json" {
     assert table.contains("$$1.75")
     assert table.contains("$$1.25")
     assert table.contains("50.0%")
+    assert table.contains("████████████")
+    assert table.contains("█████░░░░░░░")
     assert table.ends_with("\n")
+
+    // Zero-cost rows fall back to token-scaled bars.
+    let zero_cost_events: Vec<UsageEvent> = [
+        cli_event(.Claude, "2026-12-24", "unknown-model", "/work/a", "z1", cli_tok(100, 0, 0, 0), 0.0),
+        cli_event(.Claude, "2026-12-23", "unknown-model", "/work/b", "z2", cli_tok(50, 0, 0, 0), 0.0),
+    ];
+    let zero_cost_summary = summarize(zero_cost_events.view_of(), UsageFilter.empty(), .Daily);
+    let zero_cost_table = format_summary_table(zero_cost_summary);
+    assert zero_cost_table.contains("████████████")
+    assert zero_cost_table.contains("██████░░░░░░")
+
+    // Untrusted project keys strip terminal escapes and Unicode keys align by display width.
+    let esc_buf = std.bytes.Bytes.new();
+    esc_buf.push_str("/work/");
+    esc_buf.push_byte(27u8);
+    esc_buf.push_str("[31mevil");
+    esc_buf.push_byte(27u8);
+    esc_buf.push_str("[0m\r\nline");
+    let dirty_project = std.bytes.Bytes.into_str_lossy(move esc_buf);
+    let proj_events: Vec<UsageEvent> = [
+        cli_event(.Claude, "2026-12-24", "claude-sonnet-4-5", dirty_project, "p1", cli_tok(100, 50, 0, 0), 2.0),
+        cli_event(.Claude, "2026-12-24", "claude-sonnet-4-5", "/work/日本語", "p2", cli_tok(100, 50, 0, 0), 1.0),
+    ];
+    let proj_summary = summarize(proj_events.view_of(), UsageFilter.empty(), .Project);
+    let proj_table = format_summary_table(proj_summary);
+    assert !terminal.has_term_hazard(std.text.replace(proj_table, "\n", ""))
+    assert proj_table.contains("/work/evil line")
+    assert proj_table.contains("/work/日本語")
+    assert !proj_table.contains("[31m")
+    let proj_lines = std.text.lines(proj_table);
+    assert proj_lines.len() == 6u64
+    let rule_w = std.text.str_width(proj_lines[1]);
+    assert std.text.str_width(proj_lines[2]) == rule_w
+    assert std.text.str_width(proj_lines[3]) == rule_w
+    assert std.text.str_width(proj_lines[4]) == rule_w
+    assert std.text.str_width(proj_lines[5]) == rule_w
 
     let none: Vec<UsageEvent> = [];
     let empty = summarize(none.view_of(), UsageFilter.empty(), .Daily);

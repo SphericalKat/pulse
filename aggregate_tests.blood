@@ -550,13 +550,38 @@ INSERT INTO session_v2 VALUES ('ses_live', '/work/oc', 'claude-sonnet-4-5', 0.0,
         assert store.refresh_incremental(.None) == 0
         assert store.events.len() == 9
 
+        // Updating a zstd file deduplicates previously loaded events from that archive.
+        let codex_updated = "${codex_content}\n";
+        codex_updated.push(r#"{"timestamp":"2026-01-04T03:04:07Z","type":"token_usage_record","payload":{"usage":{"input_tokens":500,"cached_input_tokens":200,"cache_write_input_tokens":0,"output_tokens":25,"reasoning_output_tokens":0,"total_tokens":525},"thread_token_usage":{"total_tokens":1575}}}"#);
+        let updated_raw: [u8] = codex_updated;
+        std.sys.Fs.write(zst_path, std.compress.zstd.compress(updated_raw))?;
+        let zst_paths = Vec.new<str>();
+        zst_paths.push(zst_path.clone());
+        let zst_added = store.apply_changed_paths(zst_paths.view_of(), .None);
+        assert zst_added == 2
+        assert store.events.len() == 10
+        assert agg_count_event(store.events.view_of(), .Codex, "sess-z:1050") == 1
+        assert agg_count_event(store.events.view_of(), .Codex, "sess-z:1575") == 1
+
+        // Refresh discovers newly created harness roots after initial scan.
+        let pi_dir = std.path.join(home, ".pi/agent/sessions");
+        std.sys.Fs.make_dir_all(pi_dir)?;
+        let pi_path = std.path.join(pi_dir, "s.jsonl");
+        let pi_content = r#"{"type":"session","id":"pi-late","cwd":"/work/pi"}
+{"type":"message","id":"pi-m1","timestamp":"2026-01-08T03:04:05Z","message":{"role":"assistant","model":"gpt-6","usage":{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"reasoning":0}}}"#;
+        std.sys.write_text(pi_path, "${pi_content}\n")?;
+        let late_added = store.refresh_incremental(.None);
+        assert late_added == 1
+        assert store.events.len() == 11
+        assert agg_find_event(store.events.view_of(), .Pi, "pi-m1") is .Some(_)
+
         // Harness filter restricts scanning to matching roots only.
         let codex_store = UsageStore.new(home);
         provide { std.tasks.Tasks.Deterministic } {
             let n = codex_store.scan_initial(.Some(.Codex));
-            assert n == 1
+            assert n == 2
         }
-        assert codex_store.events.len() == 1
+        assert codex_store.events.len() == 2
         assert codex_store.cursors.len() == 1
         assert codex_store.cursors.contains_str(zst_path)
         let .Some(zc) = agg_find_event(codex_store.events.view_of(), .Codex, "sess-z:1050") else { assert false; return };

@@ -183,7 +183,7 @@ pub fn date_from_timestamp_ms(ts_ms: i64) -> str {
 }
 
 pub fn month_from_date(date: str) -> str {
-    if date.len() >= 7 {
+    if date.len() >= 7 && std.text.is_char_boundary(date, 7) {
         date[0..7].clone()
     } else {
         "unknown"

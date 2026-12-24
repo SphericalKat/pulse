@@ -57,7 +57,7 @@ pub fn lookup_pricing(raw_model: str) -> Option<ModelPricing> {
     let name = normalize_model_name(raw_model);
 
     // Anthropic Claude
-    if name.starts_with("claude-opus-4-5") || name.starts_with("claude-opus-4-6") || name.starts_with("claude-opus-5") {
+    if minor_version_at_least(name, "claude-opus-4-", 5u64) || name.starts_with("claude-opus-5") {
         return .Some(mp(5.0, 25.0, 0.5, 6.25))
     }
     if name.starts_with("claude-opus-4") || name.starts_with("claude-3-opus") || name.starts_with("claude-opus-3") {
@@ -86,7 +86,7 @@ pub fn lookup_pricing(raw_model: str) -> Option<ModelPricing> {
     if name.starts_with("gpt-5-pro") {
         return .Some(mp(15.0, 120.0, 15.0, 15.0))
     }
-    if name.starts_with("gpt-6") || gpt_minor_two_or_higher(name) {
+    if name.starts_with("gpt-6") || minor_version_at_least(name, "gpt-5.", 2u64) {
         return .Some(mp(1.75, 14.0, 0.175, 1.75))
     }
     if name.starts_with("gpt-5") {
@@ -218,10 +218,28 @@ priv fn has_compact_date_suffix(s: str, n: u64) -> bool {
     (sep == 45 || sep == 64) && has_digit_run(s, n - 8, n)
 }
 
-priv fn gpt_minor_two_or_higher(s: str) -> bool {
-    if !s.starts_with("gpt-5.") || s.len() <= 6 {
+priv fn minor_version_at_least(s: str, prefix: str, min_minor: u64) -> bool {
+    if !s.starts_with(prefix) {
         return false
     }
-    let b = s.byte(6);
-    b >= 50 && b <= 57
+    let i = prefix.len();
+    if i >= s.len() {
+        return false
+    }
+    let first = s.byte(i);
+    if first < 48 || first > 57 {
+        return false
+    }
+    let val: u64 = 0;
+    while i < s.len() {
+        let b = s.byte(i);
+        if b < 48 || b > 57 {
+            break
+        }
+        if val < 1_000_000u64 {
+            val = val * 10u64 + (b - 48u8).to_u64();
+        }
+        i = i + 1;
+    }
+    val >= min_minor
 }

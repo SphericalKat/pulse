@@ -106,9 +106,7 @@ pub fn UsageStore.refresh_incremental(
     mut store: UsageStore,
     harness_filter: Option<HarnessKind>,
 ) -> u64 needs { std.sys.Fs } {
-    if store.roots.len() == 0 {
-        store.roots = discover_harness_roots(store.home_dir);
-    }
+    store.roots = discover_harness_roots(store.home_dir);
     let paths = collect_refresh_paths(store, harness_filter);
     store.apply_changed_paths(paths.view_of(), harness_filter)
 }
@@ -449,6 +447,8 @@ priv fn apply_zstd_change(
     for ev in move out {
         store.events.push(move ev);
     }
+    let merged = deduplicate_events(store.events.view_of());
+    store.events = merged;
     count
 }
 

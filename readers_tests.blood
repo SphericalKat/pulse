@@ -203,7 +203,8 @@ test "codex plain and zstd jsonl subtract cached input and deduplicate cumulativ
         let path = std.r#test.TempDir.join(dir, "rollout.jsonl")?;
         std.sys.write_text(path, content)?;
         let out: Vec<UsageEvent> = [];
-        read_jsonl_file(.Codex, path, mut out);
+        let codex_state = StreamState.new();
+        let _ = read_jsonl_file_from(.Codex, path, 0, mut codex_state, mut out);
         assert out.len() == 4
 
         let expected_ts: i64 = parse_timestamp_ms("2026-01-02T03:04:07Z") ?? 0i64;
@@ -285,7 +286,8 @@ test "pi and dsh jsonl readers extract usage, recorded cost, and session context
         let pi_path = std.r#test.TempDir.join(dir, "pi.jsonl")?;
         std.sys.write_text(pi_path, pi_content)?;
         let pi_out: Vec<UsageEvent> = [];
-        read_jsonl_file(.Pi, pi_path, mut pi_out);
+        let pi_state = StreamState.new();
+        let _ = read_jsonl_file_from(.Pi, pi_path, 0, mut pi_state, mut pi_out);
         assert pi_out.len() == 2
 
         let expected_pi_ts: i64 = parse_timestamp_ms("2026-01-02T03:04:05Z") ?? 0i64;

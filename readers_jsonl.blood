@@ -112,15 +112,6 @@ pub fn read_jsonl_file_from(
     committed
 }
 
-pub fn read_jsonl_file(
-    harness: HarnessKind,
-    path: str,
-    mut out: Vec<UsageEvent>,
-) needs { std.sys.Fs } {
-    let state = StreamState.new();
-    let _ = read_jsonl_file_from(harness, path, 0, mut state, mut out);
-}
-
 pub fn parse_zstd_jsonl_bytes(
     harness: HarnessKind,
     path: str,
