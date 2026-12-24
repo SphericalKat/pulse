@@ -1,0 +1,609 @@
+namespace pulse
+
+@derive(Eq, Show)
+pub struct StreamState {
+    pub current_model: str = "",
+    pub current_project: str = "",
+    pub session_id: str = "",
+    pub cumulative_total: u64 = 0,
+}
+
+pub fn StreamState.new() -> StreamState {
+    StreamState {}
+}
+
+pub fn is_claude_probe_path(path: str) -> bool {
+    try {
+        let at = std.text.find_fold_from(path, "claudeprobe", 0)?;
+        at <= path.len()
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+pub fn parse_jsonl_chunk(
+    harness: HarnessKind,
+    path: str,
+    chunk: [u8],
+    is_eof: bool,
+    mut state: StreamState,
+    mut out: Vec<UsageEvent>,
+) -> u64 {
+    if harness == .Claude && is_claude_probe_path(path) {
+        return chunk.len()
+    }
+    let n = chunk.len();
+    let start: u64 = 0;
+    while start < n {
+        let nl = std.bytes.find_byte(chunk, start, n, 10);
+        if nl >= n {
+            break
+        }
+        parse_jsonl_line(harness, path, chunk[start..nl], mut state, mut out);
+        start = nl + 1;
+    }
+    if start < n && is_eof {
+        parse_jsonl_line(harness, path, chunk[start..n], mut state, mut out);
+        return n
+    }
+    start
+}
+
+pub fn read_jsonl_file_from(
+    harness: HarnessKind,
+    path: str,
+    offset: u64,
+    mut state: StreamState,
+    mut out: Vec<UsageEvent>,
+) -> u64 needs { std.sys.Fs } {
+    if harness == .Claude && is_claude_probe_path(path) {
+        return offset
+    }
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => return offset,
+    };
+    defer std.sys.Fs.close_quiet(move fd);
+    let size = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        std.sys.IoError { .. } => return offset,
+    };
+    let start = offset;
+    if size < start {
+        start = 0;
+        state = StreamState.new();
+    }
+    if size == start {
+        return start
+    }
+    let pending = std.bytes.Bytes.with_capacity(4096);
+    let buf = std.bytes.Bytes.with_capacity(READ_CHUNK);
+    let pos = start;
+    let committed = start;
+    while pos < size {
+        buf.clear();
+        let rem = size - pos;
+        let want = if rem < READ_CHUNK { rem } else { READ_CHUNK };
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, want, mut buf)?
+        } catch {
+            std.sys.IoError { .. } => break,
+        };
+        if got == 0 {
+            break
+        }
+        pos = pos + got;
+        pending.push_bytes(buf.view_of());
+        let consumed = parse_jsonl_chunk(harness, path, pending.view_of(), false, mut state, mut out);
+        if consumed > 0 {
+            committed = committed + consumed;
+            pending.consume(consumed);
+        }
+    }
+    if pos >= size && pending.len() > 0 && pending.byte(pending.len() - 1) == '}' {
+        let tail = parse_jsonl_chunk(harness, path, pending.view_of(), true, mut state, mut out);
+        if tail <= pending.len() {
+            committed = pos;
+            pending.clear();
+        }
+    }
+    committed
+}
+
+pub fn read_jsonl_file(
+    harness: HarnessKind,
+    path: str,
+    mut out: Vec<UsageEvent>,
+) needs { std.sys.Fs } {
+    let state = StreamState.new();
+    let _ = read_jsonl_file_from(harness, path, 0, mut state, mut out);
+}
+
+pub fn parse_zstd_jsonl_bytes(
+    harness: HarnessKind,
+    path: str,
+    compressed: [u8],
+    mut out: Vec<UsageEvent>,
+) {
+    if harness == .Claude && is_claude_probe_path(path) {
+        return
+    }
+    let opts = std.compress.zstd.DecodeOptions {
+        max_out: std.u64.MAX,
+        max_window: std.compress.zstd.MAX_DECODE_WINDOW,
+        reject_large_window: false,
+    };
+    let decoder = std.compress.zstd.Decoder.with_options(opts);
+    let state = StreamState.new();
+    let pending = std.bytes.Bytes.new();
+    let decoded = try {
+        let (consumed, produced) = decoder.drain_with(
+            compressed,
+            0u64,
+            { bytes => feed_zstd_bytes(harness, path, bytes, mut pending, mut state, mut out) },
+        )?;
+        let decoded_total = decoder.finish_with_reuse(
+            { bytes => feed_zstd_bytes(harness, path, bytes, mut pending, mut state, mut out) },
+        )?;
+        consumed == compressed.len() && decoded_total >= produced
+    } catch {
+        std.compress.zstd.Error.BadMagic
+        | std.compress.zstd.Error.Corrupt
+        | std.compress.zstd.Error.OutputTooLarge
+        | std.compress.zstd.Error.UnsupportedDict
+        | std.compress.zstd.Error.DictMismatch
+        | std.compress.zstd.Error.WindowTooLarge
+        | std.compress.zstd.Error.ChecksumMismatch
+        | std.compress.zstd.Error.Truncated => false,
+    };
+    if decoded && pending.len() > 0 {
+        let _ = parse_jsonl_chunk(harness, path, pending.view_of(), true, mut state, mut out);
+    }
+}
+
+pub fn read_zstd_jsonl_file(
+    harness: HarnessKind,
+    path: str,
+    mut out: Vec<UsageEvent>,
+) needs { std.sys.Fs } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    };
+    parse_zstd_jsonl_bytes(harness, path, bytes.view_of(), mut out);
+}
+
+priv const READ_CHUNK: u64 = 262_144;
+
+priv fn feed_zstd_bytes(
+    harness: HarnessKind,
+    path: str,
+    bytes: [u8],
+    mut pending: std.bytes.Bytes,
+    mut state: StreamState,
+    mut out: Vec<UsageEvent>,
+) {
+    if pending.len() == 0 {
+        let consumed = parse_jsonl_chunk(harness, path, bytes, false, mut state, mut out);
+        if consumed < bytes.len() {
+            pending.push_bytes(bytes[consumed..bytes.len()]);
+        }
+        return
+    }
+    pending.push_bytes(bytes);
+    let consumed = parse_jsonl_chunk(harness, path, pending.view_of(), false, mut state, mut out);
+    if consumed >= pending.len() {
+        pending.clear();
+    } else if consumed > 0 {
+        pending.consume(consumed);
+    }
+}
+
+priv fn parse_jsonl_line(
+    harness: HarnessKind,
+    path: str,
+    line: [u8],
+    mut state: StreamState,
+    mut out: Vec<UsageEvent>,
+) {
+    if line.len() == 0 {
+        return
+    }
+    if !line_has_keyword(harness, line) {
+        return
+    }
+    try {
+        let c = std.json.Cursor.new(line);
+        match harness {
+            .Claude => parse_claude_line(c, path, mut out)?,
+            .Codex => parse_codex_line(c, path, mut state, mut out)?,
+            .Pi => parse_pi_line(c, mut state, mut out)?,
+            .Dsh => parse_dsh_line(c, mut state, mut out)?,
+            .OpenCode => (),
+        }
+    } catch {
+        std.json.Bad { .. } => return,
+    }
+}
+
+priv fn bytes_has(haystack: [u8], needle: str) -> bool {
+    let nb: [u8] = needle;
+    std.bytes.find(haystack, 0, haystack.len(), nb) < haystack.len()
+}
+
+priv fn line_has_keyword(harness: HarnessKind, line: [u8]) -> bool {
+    match harness {
+        .Claude => bytes_has(line, "\"usage\""),
+        .Codex => bytes_has(line, "\"token_usage_record\"")
+            || bytes_has(line, "\"token_count\"")
+            || bytes_has(line, "\"session_meta\"")
+            || bytes_has(line, "\"turn_context\"")
+            || bytes_has(line, "\"thread_settings_applied\""),
+        .Pi => bytes_has(line, "\"usage\"")
+            || bytes_has(line, "\"session\"")
+            || bytes_has(line, "\"model_change\""),
+        .Dsh => bytes_has(line, "\"usage\"")
+            || bytes_has(line, "\"session\"")
+            || bytes_has(line, "\"model/selection\"")
+            || bytes_has(line, "\"request/context\""),
+        .OpenCode => false,
+    }
+}
+
+priv fn cursor_timestamp_ms(field: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    match field.kind()? {
+        .Str => {
+            let ms: i64 = parse_timestamp_ms(field.as_str()?) ?? 0i64;
+            ms
+        },
+        .Number => field.as_f64()?.to_i64(),
+        _ => 0,
+    }
+}
+
+priv fn top_timestamp_ms(c: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    match c.opt_field("timestamp")? {
+        .Some(t) => cursor_timestamp_ms(t)?,
+        .None => 0,
+    }
+}
+
+priv fn parent_dir_name(path: str) -> str {
+    let end = path.len();
+    if end == 0 {
+        return ""
+    }
+    let slash: u64 = try {
+        std.text.rfind(path, "/")?
+    } catch {
+        std.NotFound { .. } => return "",
+    };
+    if slash == 0 {
+        return ""
+    }
+    let parent = path[0..slash];
+    let prev: u64 = try {
+        std.text.rfind(parent, "/")?
+    } catch {
+        std.NotFound { .. } => return parent.clone(),
+    };
+    parent[prev + 1..slash].clone()
+}
+
+priv fn parse_claude_line(
+    c: std.json.Cursor,
+    path: str,
+    mut out: Vec<UsageEvent>,
+) fails { std.json.Bad } {
+    let .Some(msg) = c.opt_field("message")? else { return };
+    let .Some(usage) = msg.opt_field("usage")? else { return };
+    let model = msg.str_or("model", "")?;
+    if model.len() > 0 && model.byte(0) == '<' {
+        return
+    }
+    let input_tokens = usage.u64_or("input_tokens", 0)?;
+    let output_tokens = usage.u64_or("output_tokens", 0)?;
+    let cache_read_tokens = usage.u64_or("cache_read_input_tokens", 0)?;
+    let cache_write_tokens = usage.u64_or("cache_creation_input_tokens", 0)?;
+    let reasoning_tokens = match usage.opt_field("output_tokens_details")? {
+        .Some(d) => d.u64_or("thinking_tokens", 0)?,
+        .None => 0,
+    };
+    let ts = top_timestamp_ms(c)?;
+    let cwd = c.str_or("cwd", "")?;
+    let project = if cwd.len() > 0 { cwd } else { parent_dir_name(path) };
+    let msg_id = msg.str_or("id", "")?;
+    let req_id = c.str_or("requestId", "")?;
+    let uuid = c.str_or("uuid", "")?;
+    let dedup = if msg_id.len() > 0 && req_id.len() > 0 {
+        "$msg_id:$req_id"
+    } else if msg_id.len() > 0 {
+        msg_id
+    } else if req_id.len() > 0 {
+        req_id
+    } else {
+        uuid
+    };
+    let tokens = TokenCounts {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        reasoning_tokens,
+    };
+    let ev = build_usage_event(.Claude, ts, move model, move project, move dedup, tokens, .None);
+    out.push(move ev);
+}
+
+priv fn parse_codex_line(
+    c: std.json.Cursor,
+    path: str,
+    mut state: StreamState,
+    mut out: Vec<UsageEvent>,
+) fails { std.json.Bad } {
+    let kind = c.str_or("type", "")?;
+    if kind == "session_meta" {
+        let .Some(p) = c.opt_field("payload")? else { return };
+        let cwd = p.str_or("cwd", "")?;
+        if cwd.len() > 0 {
+            state.current_project = cwd;
+        }
+        let sid = p.str_or("session_id", "")?;
+        let id = p.str_or("id", "")?;
+        if sid.len() > 0 {
+            state.session_id = sid;
+        } else if id.len() > 0 {
+            state.session_id = id;
+        }
+        if state.current_model.len() == 0 {
+            if (p.opt_field("base_instructions")?) is .Some(bi) {
+                if (bi.opt_field("provenance")?) is .Some(prov) {
+                    let m = prov.str_or("model", "")?;
+                    if m.len() > 0 {
+                        state.current_model = m;
+                    }
+                }
+            }
+        }
+        return
+    }
+    if kind == "turn_context" {
+        let .Some(p) = c.opt_field("payload")? else { return };
+        let m = p.str_or("model", "")?;
+        if m.len() > 0 {
+            state.current_model = m;
+        }
+        let cwd = p.str_or("cwd", "")?;
+        if cwd.len() > 0 {
+            state.current_project = cwd;
+        }
+        return
+    }
+    if kind == "event_msg" {
+        let .Some(p) = c.opt_field("payload")? else { return };
+        let ptype = p.str_or("type", "")?;
+        if ptype == "thread_settings_applied" {
+            if (p.opt_field("thread_settings")?) is .Some(ts) {
+                let m = ts.str_or("model", "")?;
+                if m.len() > 0 {
+                    state.current_model = m;
+                }
+                let cwd = ts.str_or("cwd", "")?;
+                if cwd.len() > 0 {
+                    state.current_project = cwd;
+                }
+            }
+            return
+        }
+        if ptype == "token_count" {
+            let .Some(info) = p.opt_field("info")? else { return };
+            let usage_opt: Option<std.json.Cursor> = match info.opt_field("last_token_usage")? {
+                .Some(u) => .Some(u),
+                .None => match p.opt_field("usage")? {
+                    .Some(u) => .Some(u),
+                    .None => info.opt_field("total_token_usage")?,
+                },
+            };
+            let .Some(u) = usage_opt else { return };
+            let cum: u64 = 0;
+            let have_cum = false;
+            if (info.opt_field("total_token_usage")?) is .Some(total) {
+                if (total.opt_u64("total_tokens")?) is .Some(t) {
+                    cum = t;
+                    have_cum = true;
+                }
+            }
+            if !have_cum {
+                cum = state.cumulative_total + u.u64_or("total_tokens", 0)?;
+            }
+            emit_codex_usage(c, path, u, cum, mut state, mut out)?;
+            return
+        }
+        return
+    }
+    if kind == "token_usage_record" {
+        let .Some(p) = c.opt_field("payload")? else { return };
+        let .Some(u) = p.opt_field("usage")? else { return };
+        let cum: u64 = 0;
+        let have_cum = false;
+        if (p.opt_field("thread_token_usage")?) is .Some(total) {
+            if (total.opt_u64("total_tokens")?) is .Some(t) {
+                cum = t;
+                have_cum = true;
+            }
+        }
+        if !have_cum {
+            cum = state.cumulative_total + u.u64_or("total_tokens", 0)?;
+        }
+        emit_codex_usage(c, path, u, cum, mut state, mut out)?;
+    }
+}
+
+priv fn emit_codex_usage(
+    c: std.json.Cursor,
+    path: str,
+    u: std.json.Cursor,
+    cum: u64,
+    mut state: StreamState,
+    mut out: Vec<UsageEvent>,
+) fails { std.json.Bad } {
+    if cum <= state.cumulative_total {
+        return
+    }
+    state.cumulative_total = cum;
+    let cached = u.u64_or("cached_input_tokens", 0)?;
+    let raw_in = u.u64_or("input_tokens", 0)?;
+    let input = if raw_in >= cached { raw_in - cached } else { raw_in };
+    let tokens = TokenCounts {
+        input_tokens: input,
+        output_tokens: u.u64_or("output_tokens", 0)?,
+        cache_read_tokens: cached,
+        cache_write_tokens: u.u64_or("cache_write_input_tokens", 0)?,
+        reasoning_tokens: u.u64_or("reasoning_output_tokens", 0)?,
+    };
+    let prefix = if state.session_id.len() > 0 { state.session_id.clone() } else { path.clone() };
+    let dedup = "$prefix:$cum";
+    let ts = top_timestamp_ms(c)?;
+    let model = state.current_model.clone();
+    let project = state.current_project.clone();
+    let ev = build_usage_event(.Codex, ts, move model, move project, move dedup, tokens, .None);
+    out.push(move ev);
+}
+
+priv fn parse_pi_line(
+    c: std.json.Cursor,
+    mut state: StreamState,
+    mut out: Vec<UsageEvent>,
+) fails { std.json.Bad } {
+    let kind = c.str_or("type", "")?;
+    if kind == "session" {
+        let cwd = c.str_or("cwd", "")?;
+        if cwd.len() > 0 {
+            state.current_project = cwd;
+        }
+        let id = c.str_or("id", "")?;
+        if id.len() > 0 {
+            state.session_id = id;
+        }
+        return
+    }
+    if kind == "model_change" {
+        let m = c.str_or("modelId", "")?;
+        if m.len() > 0 {
+            state.current_model = m;
+        }
+        return
+    }
+    if kind != "message" {
+        return
+    }
+    let .Some(msg) = c.opt_field("message")? else { return };
+    if msg.str_or("role", "")? != "assistant" {
+        return
+    }
+    let .Some(usage) = msg.opt_field("usage")? else { return };
+    let input_tokens = usage.u64_or("input", 0)?;
+    let output_tokens = usage.u64_or("output", 0)?;
+    let cache_read_tokens = usage.u64_or("cacheRead", 0)?;
+    let cache_write_tokens = usage.u64_or("cacheWrite", 0)?;
+    let reasoning_tokens = usage.u64_or("reasoning", 0)?;
+    let recorded: Option<f64> = match usage.opt_field("cost")? {
+        .Some(cost) => match cost.opt_f64("total")? {
+            .Some(total) => if total > 0.0 { .Some(total) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    };
+    let msg_model = msg.str_or("model", "")?;
+    let model = if msg_model.len() > 0 { msg_model } else { state.current_model.clone() };
+    let resp_id = msg.str_or("responseId", "")?;
+    let top_id = c.str_or("id", "")?;
+    let dedup = if resp_id.len() > 0 { resp_id } else { top_id };
+    let ts = match c.opt_field("timestamp")? {
+        .Some(t) => cursor_timestamp_ms(t)?,
+        .None => match msg.opt_field("timestamp")? {
+            .Some(t) => cursor_timestamp_ms(t)?,
+            .None => 0,
+        },
+    };
+    let project = state.current_project.clone();
+    let tokens = TokenCounts {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        reasoning_tokens,
+    };
+    let ev = build_usage_event(.Pi, ts, move model, move project, move dedup, tokens, recorded);
+    out.push(move ev);
+}
+
+priv fn parse_dsh_line(
+    c: std.json.Cursor,
+    mut state: StreamState,
+    mut out: Vec<UsageEvent>,
+) fails { std.json.Bad } {
+    let kind = c.str_or("type", "")?;
+    if kind == "session" {
+        let cwd = c.str_or("cwd", "")?;
+        if cwd.len() > 0 {
+            state.current_project = cwd;
+        }
+        let id = c.str_or("id", "")?;
+        if id.len() > 0 {
+            state.session_id = id;
+        }
+        return
+    }
+    if kind == "model/selection" || kind == "request/context" {
+        if (c.opt_field("data")?) is .Some(data) {
+            let m = data.str_or("model", "")?;
+            if m.len() > 0 {
+                state.current_model = m;
+            }
+        }
+        return
+    }
+    if kind != "assistant/message" {
+        return
+    }
+    let .Some(data) = c.opt_field("data")? else { return };
+    let .Some(usage) = data.opt_field("usage")? else { return };
+    let input_tokens = usage.u64_or("inputTokens", 0)?;
+    let output_tokens = usage.u64_or("outputTokens", 0)?;
+    let cache_read_tokens = usage.u64_or("cacheReadTokens", 0)?;
+    let cache_write_tokens = usage.u64_or("cacheWriteTokens", 0)?;
+    let model = match data.opt_field("message")? {
+        .Some(msg) => {
+            let src_model = match msg.opt_field("source")? {
+                .Some(src) => src.str_or("model", "")?,
+                .None => "",
+            };
+            if src_model.len() > 0 { src_model } else { state.current_model.clone() }
+        },
+        .None => state.current_model.clone(),
+    };
+    let ts = match c.opt_field("time")? {
+        .Some(t) => cursor_timestamp_ms(t)?,
+        .None => top_timestamp_ms(c)?,
+    };
+    let seq = c.u64_or("seq", 0)?;
+    let msg_id = match data.opt_field("message")? {
+        .Some(msg) => msg.str_or("id", "")?,
+        .None => "",
+    };
+    let dedup = if msg_id.len() > 0 { msg_id } else { "${state.session_id}:$seq" };
+    let project = state.current_project.clone();
+    let tokens = TokenCounts {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        reasoning_tokens: 0,
+    };
+    let ev = build_usage_event(.Dsh, ts, move model, move project, move dedup, tokens, .None);
+    out.push(move ev);
+}

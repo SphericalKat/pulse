@@ -1,0 +1,422 @@
+namespace pulse
+
+pub fn read_opencode_db(db_path: str, mut out: Vec<UsageEvent>) needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(db_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+    if !exists {
+        return
+    }
+    let db = try {
+        bsqlite.Database.open(db_path)?
+    } catch {
+        e => {
+            if !(e is .Busy) {
+                return
+            }
+            let bytes = try {
+                std.sys.Fs.read(db_path)?
+            } catch {
+                std.sys.IoError { .. } => return,
+            };
+            try {
+                bsqlite.Database.open_memory(bytes.view_of(), bsqlite.Access.Reader)?
+            } catch {
+                e => {
+                    let _ = e;
+                    return
+                },
+            }
+        },
+    };
+    defer bsqlite.Database.close(move db);
+
+    let tables = load_tables(mut db);
+    let v2_sql: str = tables.get_cloned_str("session_v2") ?? "";
+    let legacy_session_sql: str = tables.get_cloned_str("session") ?? "";
+    let has_session_message = tables.contains_str("session_message");
+    let has_legacy_message = tables.contains_str("message");
+
+    let seen = Set.new<str>();
+    let v2_rows: u64 = 0;
+    if v2_sql.len() > 0 && v2_sql.contains("tokens_input") {
+        v2_rows = read_session_rollup(mut db, "session_v2", false, mut seen, mut out);
+    }
+    if v2_rows == 0 && has_session_message {
+        read_session_messages(mut db, v2_sql.len() > 0, mut seen, mut out);
+    }
+    if legacy_session_sql.len() > 0 && legacy_session_sql.contains("tokens_input") {
+        let _ = read_session_rollup(mut db, "session", true, mut seen, mut out);
+    }
+    if has_legacy_message {
+        read_legacy_messages(mut db, mut seen, mut out);
+    }
+}
+
+priv fn load_tables(mut db: bsqlite.Database) -> Map<str, str> needs { std.sys.Fs } {
+    let tables = Map.new<str, str>();
+    let rs = try {
+        db.query("SELECT name, sql FROM sqlite_master WHERE type = 'table'")?
+    } catch {
+        e => {
+            let _ = e;
+            return tables
+        },
+    };
+    for i in 0..rs.len() {
+        let name = cell_text(rs, i, 0);
+        let sql = cell_text(rs, i, 1);
+        if name.len() > 0 {
+            tables.insert(move name, move sql);
+        }
+    }
+    tables
+}
+
+priv fn cell_text(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if rs.cell(row, col) is .Some(v) {
+        match v {
+            .Text(bs) => return std.text.from_utf8_lossy(bs.view_of()),
+            .Blob(bs) => return std.text.from_utf8_lossy(bs.view_of()),
+            _ => return "",
+        }
+    }
+    ""
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    if rs.cell(row, col) is .Some(v) {
+        if v.as_i64() is .Some(n) {
+            return n
+        }
+        if v.as_f64() is .Some(f) {
+            return f.to_i64()
+        }
+    }
+    0
+}
+
+priv fn cell_u64(rs: bsqlite.RowSet, row: u64, col: u64) -> u64 {
+    let n = cell_i64(rs, row, col);
+    if n > 0 { n.to_u64() } else { 0 }
+}
+
+priv fn cell_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+    if rs.cell(row, col) is .Some(v) {
+        if v.as_f64() is .Some(f) {
+            return f
+        }
+        if v.as_i64() is .Some(n) {
+            return n.to_f64()
+        }
+    }
+    0.0
+}
+
+priv fn cursor_of(s: str) -> std.json.Cursor {
+    let raw: [u8] = s;
+    std.json.Cursor.new(raw)
+}
+
+priv fn parse_model_text(raw: str) -> str {
+    let trimmed = std.text.trim(raw);
+    if trimmed.len() == 0 {
+        return ""
+    }
+    if trimmed.byte(0) == '{' {
+        let c = cursor_of(trimmed);
+        let id = try {
+            c.str_or("id", "")?
+        } catch {
+            std.json.Bad { .. } => return "",
+        };
+        if id.len() > 0 {
+            return id
+        }
+        let mid = try {
+            c.str_or("modelID", "")?
+        } catch {
+            std.json.Bad { .. } => return "",
+        };
+        if mid.len() > 0 {
+            return mid
+        }
+        return ""
+    }
+    trimmed.clone()
+}
+
+priv fn parse_opencode_tokens(tokens_c: std.json.Cursor) -> TokenCounts fails { std.json.Bad } {
+    let input = tokens_c.u64_or("input", 0)?;
+    let output = tokens_c.u64_or("output", 0)?;
+    let reasoning = tokens_c.u64_or("reasoning", 0)?;
+    let cache_read = match tokens_c.opt_field("cache")? {
+        .Some(cache) => cache.u64_or("read", 0)?,
+        .None => 0,
+    };
+    let cache_write = match tokens_c.opt_field("cache")? {
+        .Some(cache) => cache.u64_or("write", 0)?,
+        .None => 0,
+    };
+    TokenCounts {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        reasoning_tokens: reasoning,
+    }
+}
+
+priv fn tokens_empty(t: TokenCounts) -> bool {
+    t.input_tokens == 0
+        && t.output_tokens == 0
+        && t.reasoning_tokens == 0
+        && t.cache_read_tokens == 0
+        && t.cache_write_tokens == 0
+}
+
+priv fn read_session_rollup(
+    mut db: bsqlite.Database,
+    table: str,
+    skip_seen: bool,
+    mut seen: Set<str>,
+    mut out: Vec<UsageEvent>,
+) -> u64 needs { std.sys.Fs } {
+    let sql = "SELECT id, directory, model, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, time_updated, time_created FROM $table WHERE (tokens_input + tokens_output + tokens_reasoning + tokens_cache_read + tokens_cache_write) > 0";
+    let rs = try {
+        db.query(sql)?
+    } catch {
+        e => {
+            let _ = e;
+            return 0
+        },
+    };
+    let added: u64 = 0;
+    for i in 0..rs.len() {
+        let id = cell_text(rs, i, 0);
+        if id.len() > 0 {
+            if skip_seen && seen.contains_str(id) {
+                continue
+            }
+            let _ = seen.insert(id.clone());
+        }
+        let directory = cell_text(rs, i, 1);
+        let model = parse_model_text(cell_text(rs, i, 2));
+        let cost = cell_f64(rs, i, 3);
+        let recorded: Option<f64> = if cost > 0.0 { .Some(cost) } else { .None };
+        let tokens = TokenCounts {
+            input_tokens: cell_u64(rs, i, 4),
+            output_tokens: cell_u64(rs, i, 5),
+            reasoning_tokens: cell_u64(rs, i, 6),
+            cache_read_tokens: cell_u64(rs, i, 7),
+            cache_write_tokens: cell_u64(rs, i, 8),
+        };
+        let time_updated = cell_i64(rs, i, 9);
+        let time_created = cell_i64(rs, i, 10);
+        let ts = if time_updated > 0 { time_updated } else { time_created };
+        let ev = build_usage_event(.OpenCode, ts, move model, move directory, move id, tokens, recorded);
+        out.push(move ev);
+        added = added + 1;
+    }
+    added
+}
+
+priv fn read_session_messages(
+    mut db: bsqlite.Database,
+    has_v2: bool,
+    mut seen: Set<str>,
+    mut out: Vec<UsageEvent>,
+) needs { std.sys.Fs } {
+    let sql = if has_v2 {
+        "SELECT sm.id, sm.session_id, sm.data, s.directory, sm.time_updated, sm.time_created, sm.seq FROM session_message sm LEFT JOIN session_v2 s ON s.id = sm.session_id WHERE sm.type = 'assistant'"
+    } else {
+        "SELECT id, session_id, data, '', time_updated, time_created, seq FROM session_message WHERE type = 'assistant'"
+    };
+    let rs = try {
+        db.query(sql)?
+    } catch {
+        e => {
+            let _ = e;
+            return
+        },
+    };
+    for i in 0..rs.len() {
+        let msg_id = cell_text(rs, i, 0);
+        let session_id = cell_text(rs, i, 1);
+        if session_id.len() > 0 {
+            let _ = seen.insert(session_id.clone());
+        }
+        let data = cell_text(rs, i, 2);
+        let directory = cell_text(rs, i, 3);
+        let row_updated = cell_i64(rs, i, 4);
+        let row_created = cell_i64(rs, i, 5);
+        let seq = cell_u64(rs, i, 6);
+        if data.len() == 0 {
+            continue
+        }
+        try {
+            let c = cursor_of(data);
+            parse_opencode_message_cursor(c, msg_id, session_id, directory, row_updated, row_created, seq, mut out)?;
+        } catch {
+            std.json.Bad { .. } => continue,
+        }
+    }
+}
+
+priv fn parse_opencode_message_cursor(
+    c: std.json.Cursor,
+    msg_id: str,
+    session_id: str,
+    directory: str,
+    row_updated: i64,
+    row_created: i64,
+    seq: u64,
+    mut out: Vec<UsageEvent>,
+) fails { std.json.Bad } {
+    let .Some(tokens_c) = c.opt_field("tokens")? else { return };
+    let tokens = parse_opencode_tokens(tokens_c)?;
+    if tokens_empty(tokens) {
+        return
+    }
+    let cost = c.f64_or("cost", 0.0)?;
+    let recorded: Option<f64> = if cost > 0.0 { .Some(cost) } else { .None };
+    let model = opencode_message_model(c)?;
+    let ts = opencode_message_timestamp(c, row_updated, row_created)?;
+    let dedup = if msg_id.len() > 0 { msg_id.clone() } else { "$session_id:$seq" };
+    let project = directory.clone();
+    let ev = build_usage_event(.OpenCode, ts, move model, move project, move dedup, tokens, recorded);
+    out.push(move ev);
+}
+
+priv fn opencode_message_model(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if (c.opt_field("model")?) is .Some(m) {
+        match m.kind()? {
+            .Object => {
+                let id = m.str_or("id", "")?;
+                if id.len() > 0 {
+                    return id
+                }
+                let mid = m.str_or("modelID", "")?;
+                if mid.len() > 0 {
+                    return mid
+                }
+            },
+            .Str => {
+                let s = m.as_str()?;
+                if s.len() > 0 {
+                    return s
+                }
+            },
+            _ => (),
+        }
+    }
+    c.str_or("modelID", "")?
+}
+
+priv fn opencode_message_timestamp(
+    c: std.json.Cursor,
+    row_updated: i64,
+    row_created: i64,
+) -> i64 fails { std.json.Bad } {
+    if (c.opt_field("time")?) is .Some(t) {
+        if (t.opt_field("completed")?) is .Some(done) {
+            let ms = cursor_timestamp_ms(done)?;
+            if ms > 0 {
+                return ms
+            }
+        }
+        if (t.opt_field("created")?) is .Some(created) {
+            let ms = cursor_timestamp_ms(created)?;
+            if ms > 0 {
+                return ms
+            }
+        }
+    }
+    if row_updated > 0 { row_updated } else { row_created }
+}
+
+priv fn read_legacy_messages(
+    mut db: bsqlite.Database,
+    mut seen: Set<str>,
+    mut out: Vec<UsageEvent>,
+) needs { std.sys.Fs } {
+    let rs = try {
+        db.query("SELECT id, session_id, data, time_updated, time_created FROM message")?
+    } catch {
+        e => {
+            let _ = e;
+            return
+        },
+    };
+    for i in 0..rs.len() {
+        let session_id = cell_text(rs, i, 1);
+        if session_id.len() > 0 && seen.contains_str(session_id) {
+            continue
+        }
+        let msg_id = cell_text(rs, i, 0);
+        let data = cell_text(rs, i, 2);
+        let row_updated = cell_i64(rs, i, 3);
+        let row_created = cell_i64(rs, i, 4);
+        parse_legacy_message_data(data, msg_id, session_id, row_updated, row_created, mut out);
+    }
+}
+
+priv fn parse_legacy_message_data(
+    data: str,
+    msg_id: str,
+    session_id: str,
+    row_updated: i64,
+    row_created: i64,
+    mut out: Vec<UsageEvent>,
+) {
+    if data.len() == 0 {
+        return
+    }
+    try {
+        let c = cursor_of(data);
+        parse_legacy_message_cursor(c, msg_id, session_id, row_updated, row_created, mut out)?;
+    } catch {
+        std.json.Bad { .. } => return,
+    }
+}
+
+priv fn parse_legacy_message_cursor(
+    c: std.json.Cursor,
+    msg_id: str,
+    session_id: str,
+    row_updated: i64,
+    row_created: i64,
+    mut out: Vec<UsageEvent>,
+) fails { std.json.Bad } {
+    let role = c.str_or("role", "")?;
+    let has_tokens = (c.opt_field("tokens")?) is .Some;
+    if role != "assistant" && !has_tokens {
+        return
+    }
+    let .Some(tokens_c) = c.opt_field("tokens")? else { return };
+    let tokens = parse_opencode_tokens(tokens_c)?;
+    if tokens_empty(tokens) {
+        return
+    }
+    let cost = c.f64_or("cost", 0.0)?;
+    let recorded: Option<f64> = if cost > 0.0 { .Some(cost) } else { .None };
+    let model = legacy_message_model(c)?;
+    let project = match c.opt_field("path")? {
+        .Some(p) => p.str_or("cwd", "")?,
+        .None => "",
+    };
+    let ts = opencode_message_timestamp(c, row_updated, row_created)?;
+    let dedup = if msg_id.len() > 0 { msg_id.clone() } else { session_id.clone() };
+    let ev = build_usage_event(.OpenCode, ts, move model, move project, move dedup, tokens, recorded);
+    out.push(move ev);
+}
+
+priv fn legacy_message_model(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let mid = c.str_or("modelID", "")?;
+    if mid.len() > 0 {
+        return mid
+    }
+    opencode_message_model(c)?
+}

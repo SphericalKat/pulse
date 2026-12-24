@@ -1,0 +1,405 @@
+namespace pulse
+
+priv fn append_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?;
+    defer std.sys.Fs.close_quiet(move fd);
+    std.sys.Fs.write_all(fd, bytes)?;
+}
+
+priv fn slice_bytes(s: str, from: u64, to: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new();
+    b.push_str_range(s, from, to - from);
+    b.into_vec()
+}
+
+priv fn find_event(out: Vec<UsageEvent>, dedup: str) -> Option<UsageEvent> {
+    for i in 0..out.len() {
+        if out[i].dedup_id == dedup {
+            return .Some(out[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn create_fixture_db(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?;
+    defer bsqlite.Database.close(move db);
+    let _ = db.exec(sql)?;
+}
+
+test "claude jsonl parses usage, skips probe and synthetic lines, and ignores malformed lines" {
+    let content = r#"{"message":{"model":"claude-sonnet-4-5","id":"msg_1","usage":{"input_tokens":100,"output_tokens":50,"cache_read_input_tokens":200,"cache_creation_input_tokens":30,"output_tokens_details":{"thinking_tokens":7}}},"timestamp":"2026-01-02T03:04:05Z","cwd":"/work/demo","requestId":"req_1","uuid":"u1"}
+{"message":{"usage":
+{"message":{"model":"<synthetic>","usage":{"input_tokens":1,"output_tokens":1}},"timestamp":"2026-01-02T03:04:05Z","cwd":"/work/demo"}
+{"message":{"model":"claude-sonnet-4-5","content":[{"type":"tool_result","content":"no usage here"}]}}
+{"message":{"model":"claude-opus-4-6","id":"msg_2","usage":{"input_tokens":10,"output_tokens":5}},"timestamp":1767323045000,"requestId":"req_2","uuid":"u2"}
+{"message":{"model":"claude-haiku-4-5","usage":{"input_tokens":1,"output_tokens":2}},"timestamp":"2026-01-02T03:04:05Z","uuid":"uuid-only"}"#;
+    let raw: [u8] = content;
+    let state = StreamState.new();
+    let out: Vec<UsageEvent> = [];
+    let path = "/home/tester/.claude/projects/-tmp-demo/session-1.jsonl";
+    let consumed = parse_jsonl_chunk(.Claude, path, raw, true, mut state, mut out);
+    assert consumed == raw.len()
+    assert out.len() == 3
+
+    let expected_ts: i64 = parse_timestamp_ms("2026-01-02T03:04:05Z") ?? 0i64;
+    let .Some(first) = find_event(out, "msg_1:req_1") else { assert false; return };
+    assert first.harness == .Claude
+    assert first.model == "claude-sonnet-4-5"
+    assert first.project == "/work/demo"
+    assert first.timestamp_ms == expected_ts
+    assert first.tokens.input_tokens == 100
+    assert first.tokens.output_tokens == 50
+    assert first.tokens.cache_read_tokens == 200
+    assert first.tokens.cache_write_tokens == 30
+    assert first.tokens.reasoning_tokens == 7
+    assert first.recorded_cost_usd is .None
+    assert first.cost_usd > 0.0
+
+    let .Some(second) = find_event(out, "msg_2:req_2") else { assert false; return };
+    assert second.model == "claude-opus-4-6"
+    assert second.project == "-tmp-demo"
+    assert second.timestamp_ms == 1767323045000
+    assert second.tokens.input_tokens == 10
+    assert second.tokens.output_tokens == 5
+    assert second.tokens.cache_read_tokens == 0
+    assert second.tokens.cache_write_tokens == 0
+    assert second.tokens.reasoning_tokens == 0
+
+    let .Some(third) = find_event(out, "uuid-only") else { assert false; return };
+    assert third.model == "claude-haiku-4-5"
+    assert third.project == "-tmp-demo"
+    assert third.timestamp_ms == expected_ts
+
+    assert is_claude_probe_path("/home/tester/.claude/projects/ClaudeProbe/session.jsonl")
+    assert is_claude_probe_path("/home/tester/.claude/projects/claudeprobe/session.jsonl")
+    assert !is_claude_probe_path(path)
+    let probe_state = StreamState.new();
+    let probe_out: Vec<UsageEvent> = [];
+    let probe_consumed = parse_jsonl_chunk(
+        .Claude,
+        "/home/tester/.claude/projects/ClaudeProbe/session.jsonl",
+        raw,
+        true,
+        mut probe_state,
+        mut probe_out,
+    );
+    assert probe_consumed == raw.len()
+    assert probe_out.len() == 0
+}
+
+test "incremental file reads consume complete lines and hold partial trailing writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pulse-inc")?;
+        defer std.r#test.TempDir.close_quiet(move dir);
+        let path = std.r#test.TempDir.join(dir, "session.jsonl")?;
+        let line1 = r#"{"message":{"model":"claude-sonnet-4-5","id":"m1","usage":{"input_tokens":10,"output_tokens":5}},"timestamp":"2026-01-02T03:04:05Z","cwd":"/work/one","requestId":"r1"}"#;
+        let line2 = r#"{"message":{"model":"claude-opus-4-6","id":"m2","usage":{"input_tokens":20,"output_tokens":7}},"timestamp":"2026-01-02T03:04:06Z","cwd":"/work/two","requestId":"r2"}"#;
+        let state = StreamState.new();
+        let out: Vec<UsageEvent> = [];
+        std.sys.write_text(path, "${line1}\n")?;
+        let off1 = read_jsonl_file_from(.Claude, path, 0, mut state, mut out);
+        assert off1 == line1.len() + 1
+        assert out.len() == 1
+
+        let half = line2.len() / 2;
+        append_bytes(path, slice_bytes(line2, 0, half))?;
+        let off2 = read_jsonl_file_from(.Claude, path, off1, mut state, mut out);
+        assert off2 == off1
+        assert out.len() == 1
+
+        append_bytes(path, slice_bytes(line2, half, line2.len()))?;
+        append_bytes(path, "\n")?;
+        let off3 = read_jsonl_file_from(.Claude, path, off1, mut state, mut out);
+        assert off3 == line1.len() + 1 + line2.len() + 1
+        assert out.len() == 2
+        let .Some(ev2) = find_event(out, "m2:r2") else { assert false; return };
+        assert ev2.model == "claude-opus-4-6"
+        assert ev2.tokens.input_tokens == 20
+        assert ev2.tokens.output_tokens == 7
+
+        let off4 = read_jsonl_file_from(.Claude, path, off3, mut state, mut out);
+        assert off4 == off3
+        assert out.len() == 2
+
+        let path2 = std.r#test.TempDir.join(dir, "no-newline.jsonl")?;
+        std.sys.write_text(path2, line1)?;
+        let state2 = StreamState.new();
+        let out2: Vec<UsageEvent> = [];
+        let off5 = read_jsonl_file_from(.Claude, path2, 0, mut state2, mut out2);
+        assert off5 == line1.len()
+        assert out2.len() == 1
+
+        let probe_dir = std.r#test.TempDir.join(dir, "ClaudeProbe")?;
+        std.sys.Fs.make_dir_all(probe_dir)?;
+        let probe_path = std.r#test.TempDir.join(dir, "ClaudeProbe/session.jsonl")?;
+        std.sys.write_text(probe_path, line1)?;
+        let probe_state = StreamState.new();
+        let probe_out: Vec<UsageEvent> = [];
+        let probe_off = read_jsonl_file_from(.Claude, probe_path, 0, mut probe_state, mut probe_out);
+        assert probe_off == 0
+        assert probe_out.len() == 0
+    }
+}
+
+test "codex plain and zstd jsonl subtract cached input and deduplicate cumulative turns" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pulse-codex")?;
+        defer std.r#test.TempDir.close_quiet(move dir);
+        let content = r#"{"timestamp":"2026-01-02T03:04:05Z","type":"session_meta","payload":{"session_id":"sess-1","id":"sess-1","cwd":"/work/codex","base_instructions":{"provenance":{"model":"gpt-5-codex"}}}}
+{"timestamp":"2026-01-02T03:04:06Z","type":"turn_context","payload":{"model":"gpt-5-codex","cwd":"/work/codex"}}
+{"timestamp":"2026-01-02T03:04:07Z","type":"token_usage_record","payload":{"usage":{"input_tokens":1000,"cached_input_tokens":400,"cache_write_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":10,"total_tokens":1050},"thread_token_usage":{"total_tokens":1050}}}
+{"timestamp":"2026-01-02T03:04:07Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"cache_write_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":10,"total_tokens":1050},"total_token_usage":{"total_tokens":1050}}}}
+{"timestamp":"2026-01-02T03:04:08Z","type":"token_usage_record","payload":{"usage":{"input_tokens":2000,"cached_input_tokens":1500,"cache_write_input_tokens":0,"output_tokens":80,"reasoning_output_tokens":20,"total_tokens":2080},"thread_token_usage":{"total_tokens":3130}}}
+{"timestamp":"2026-01-02T03:04:08Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":2000,"cached_input_tokens":1500,"cache_write_input_tokens":0,"output_tokens":80,"reasoning_output_tokens":20,"total_tokens":2080},"total_token_usage":{"total_tokens":3130}}}}
+{"timestamp":"2026-01-02T03:04:09Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500,"cached_input_tokens":100,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":0,"total_tokens":520},"total_token_usage":{"total_tokens":3650}}}}"#;
+        let path = std.r#test.TempDir.join(dir, "rollout.jsonl")?;
+        std.sys.write_text(path, content)?;
+        let out: Vec<UsageEvent> = [];
+        read_jsonl_file(.Codex, path, mut out);
+        assert out.len() == 3
+
+        let expected_ts: i64 = parse_timestamp_ms("2026-01-02T03:04:07Z") ?? 0i64;
+        let .Some(e1) = find_event(out, "sess-1:1050") else { assert false; return };
+        assert e1.harness == .Codex
+        assert e1.model == "gpt-5-codex"
+        assert e1.project == "/work/codex"
+        assert e1.tokens.input_tokens == 600
+        assert e1.tokens.cache_read_tokens == 400
+        assert e1.tokens.output_tokens == 50
+        assert e1.tokens.reasoning_tokens == 10
+        assert e1.timestamp_ms == expected_ts
+
+        let .Some(e2) = find_event(out, "sess-1:3130") else { assert false; return };
+        assert e2.tokens.input_tokens == 500
+        assert e2.tokens.cache_read_tokens == 1500
+        assert e2.tokens.output_tokens == 80
+        assert e2.tokens.reasoning_tokens == 20
+
+        let .Some(e3) = find_event(out, "sess-1:3650") else { assert false; return };
+        assert e3.tokens.input_tokens == 400
+        assert e3.tokens.cache_read_tokens == 100
+        assert e3.tokens.output_tokens == 20
+        assert e3.tokens.reasoning_tokens == 0
+
+        let zpath = std.r#test.TempDir.join(dir, "rollout.jsonl.zst")?;
+        let raw: [u8] = content;
+        let compressed = std.compress.zstd.compress(raw);
+        std.sys.Fs.write(zpath, compressed)?;
+        let zout: Vec<UsageEvent> = [];
+        read_zstd_jsonl_file(.Codex, zpath, mut zout);
+        assert zout.len() == 3
+        let .Some(z1) = find_event(zout, "sess-1:1050") else { assert false; return };
+        assert z1.tokens.input_tokens == 600
+        assert z1.tokens.cache_read_tokens == 400
+
+        let bad: Vec<u8> = [1u8, 2u8, 3u8];
+        let bout: Vec<UsageEvent> = [];
+        parse_zstd_jsonl_bytes(.Codex, "/tmp/bad.jsonl.zst", bad.view_of(), mut bout);
+        assert bout.len() == 0
+    }
+}
+
+test "pi and dsh jsonl readers extract usage, recorded cost, and session context" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pulse-pi-dsh")?;
+        defer std.r#test.TempDir.close_quiet(move dir);
+        let pi_content = r#"{"type":"session","id":"pi-sess","cwd":"/work/pi"}
+{"type":"model_change","modelId":"gpt-6.1-sol"}
+{"type":"message","id":"u1","message":{"role":"user","content":"hi"}}
+{"type":"message","id":"top-id","timestamp":"2026-01-02T03:04:05Z","message":{"role":"assistant","model":"gpt-6.1-sol","usage":{"input":1000,"output":200,"cacheRead":300,"cacheWrite":40,"reasoning":15,"cost":{"total":0.025}},"responseId":"resp-1"}}
+{"type":"message","id":"top-id-2","timestamp":"2026-01-02T03:05:00Z","message":{"role":"assistant","usage":{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"reasoning":0,"cost":{"total":0}},"responseId":""}}"#;
+        let pi_path = std.r#test.TempDir.join(dir, "pi.jsonl")?;
+        std.sys.write_text(pi_path, pi_content)?;
+        let pi_out: Vec<UsageEvent> = [];
+        read_jsonl_file(.Pi, pi_path, mut pi_out);
+        assert pi_out.len() == 2
+
+        let expected_pi_ts: i64 = parse_timestamp_ms("2026-01-02T03:04:05Z") ?? 0i64;
+        let .Some(p1) = find_event(pi_out, "resp-1") else { assert false; return };
+        assert p1.harness == .Pi
+        assert p1.model == "gpt-6.1-sol"
+        assert p1.project == "/work/pi"
+        assert p1.tokens.input_tokens == 1000
+        assert p1.tokens.output_tokens == 200
+        assert p1.tokens.cache_read_tokens == 300
+        assert p1.tokens.cache_write_tokens == 40
+        assert p1.tokens.reasoning_tokens == 15
+        assert p1.recorded_cost_usd == .Some(0.025)
+        assert p1.cost_usd == 0.025
+        assert p1.timestamp_ms == expected_pi_ts
+
+        let .Some(p2) = find_event(pi_out, "top-id-2") else { assert false; return };
+        assert p2.model == "gpt-6.1-sol"
+        assert p2.tokens.input_tokens == 10
+        assert p2.tokens.output_tokens == 5
+        assert p2.recorded_cost_usd is .None
+        assert p2.cost_usd > 0.0
+
+        let dsh_content = r#"{"type":"session","version":4,"id":"dsh-sess","cwd":"/work/dsh"}
+{"type":"model/selection","seq":1,"time":1767323045000,"data":{"model":"deepseek-v4p1"}}
+{"type":"request/context","seq":2,"time":1767323046000,"data":{"model":"deepseek-v4p1"}}
+{"type":"assistant/message","seq":3,"time":1767323047000,"data":{"message":{"role":"assistant","id":"dsh-msg-1","source":{"model":"deepseek-v4p1"}},"usage":{"inputTokens":1000,"outputTokens":200,"cacheReadTokens":300,"cacheWriteTokens":40}}}
+{"type":"assistant/message","seq":4,"time":1767323048000,"data":{"message":{"role":"assistant"},"usage":{"inputTokens":10,"outputTokens":5}}}"#;
+        let dsh_raw: [u8] = dsh_content;
+        let dsh_compressed = std.compress.zstd.compress(dsh_raw);
+        let dsh_path = std.r#test.TempDir.join(dir, "session.v4.jsonl.zstd")?;
+        std.sys.Fs.write(dsh_path, dsh_compressed)?;
+        let dsh_out: Vec<UsageEvent> = [];
+        read_zstd_jsonl_file(.Dsh, dsh_path, mut dsh_out);
+        assert dsh_out.len() == 2
+
+        let .Some(d1) = find_event(dsh_out, "dsh-msg-1") else { assert false; return };
+        assert d1.harness == .Dsh
+        assert d1.model == "deepseek-v4p1"
+        assert d1.project == "/work/dsh"
+        assert d1.tokens.input_tokens == 1000
+        assert d1.tokens.output_tokens == 200
+        assert d1.tokens.cache_read_tokens == 300
+        assert d1.tokens.cache_write_tokens == 40
+        assert d1.timestamp_ms == 1767323047000
+
+        let .Some(d2) = find_event(dsh_out, "dsh-sess:4") else { assert false; return };
+        assert d2.model == "deepseek-v4p1"
+        assert d2.tokens.input_tokens == 10
+        assert d2.tokens.output_tokens == 5
+        assert d2.timestamp_ms == 1767323048000
+    }
+}
+
+test "opencode session_v2 rollup parses json models, costs, and leaves the database untouched" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pulse-db-v2")?;
+        defer std.r#test.TempDir.close_quiet(move dir);
+        let path = std.r#test.TempDir.join(dir, "opencode.db")?;
+        create_fixture_db(
+            path,
+            r#"CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, model TEXT, cost REAL, tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER, time_updated INTEGER, time_created INTEGER);
+INSERT INTO session_v2 VALUES ('ses_a', '/work/a', '{"id":"claude-sonnet-4-5","providerID":"anthropic"}', 0.0, 1000, 500, 0, 2000, 100, 1767323045000, 1767323000000);
+INSERT INTO session_v2 VALUES ('ses_b', '/work/b', 'gpt-5-codex', 0.25, 10, 5, 0, 0, 0, 0, 1767323100000);
+INSERT INTO session_v2 VALUES ('ses_zero', '/work/zero', 'gpt-5-codex', 0.0, 0, 0, 0, 0, 0, 1767323100000, 1767323100000);"#,
+        )?;
+        let before = std.sys.Fs.read(path)?;
+        let out: Vec<UsageEvent> = [];
+        read_opencode_db(path, mut out);
+        assert out.len() == 2
+
+        let .Some(a) = find_event(out, "ses_a") else { assert false; return };
+        assert a.harness == .OpenCode
+        assert a.model == "claude-sonnet-4-5"
+        assert a.project == "/work/a"
+        assert a.tokens.input_tokens == 1000
+        assert a.tokens.output_tokens == 500
+        assert a.tokens.cache_read_tokens == 2000
+        assert a.tokens.cache_write_tokens == 100
+        assert a.recorded_cost_usd is .None
+        assert a.cost_usd > 0.0
+        assert a.timestamp_ms == 1767323045000
+        assert a.date == date_from_timestamp_ms(1767323045000)
+
+        let .Some(b) = find_event(out, "ses_b") else { assert false; return };
+        assert b.model == "gpt-5-codex"
+        assert b.project == "/work/b"
+        assert b.recorded_cost_usd == .Some(0.25)
+        assert b.cost_usd == 0.25
+        assert b.timestamp_ms == 1767323100000
+        assert find_event(out, "ses_zero") is .None
+
+        let after = std.sys.Fs.read(path)?;
+        assert std.bytes.eq(before.view_of(), after.view_of())
+        assert !std.sys.Fs.exists("${path}-wal")?
+        assert !std.sys.Fs.exists("${path}-shm")?
+    }
+}
+
+test "opencode falls back to session_message and legacy tables without double counting" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pulse-db-mixed")?;
+        defer std.r#test.TempDir.close_quiet(move dir);
+        let path = std.r#test.TempDir.join(dir, "mixed.db")?;
+        create_fixture_db(
+            path,
+            r#"CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT);
+INSERT INTO session_v2 VALUES ('ses_msg', '/work/msg');
+CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);
+INSERT INTO session_message VALUES ('msg_a', 'ses_msg', 'assistant', 1, 1767323040000, 1767323049000, '{"model":{"providerID":"anthropic","id":"claude-opus-4-6"},"cost":0.5,"tokens":{"input":100,"output":50,"reasoning":10,"cache":{"read":200,"write":30}},"time":{"created":1767323040000,"completed":1767323048000}}');
+INSERT INTO session_message VALUES ('msg_user', 'ses_msg', 'user', 2, 1767323049500, 1767323049500, '{}');
+INSERT INTO session_message VALUES ('msg_zero', 'ses_msg', 'assistant', 3, 1767323049600, 1767323049600, '{"model":"x","tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}');
+CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, model TEXT, cost REAL, tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER, time_updated INTEGER, time_created INTEGER);
+INSERT INTO session VALUES ('ses_msg', '/work/msg', 'gpt-5-codex', 9.0, 999, 999, 0, 0, 0, 1767323099000, 1767323099000);
+INSERT INTO session VALUES ('ses_legacy_sess', '/work/legacy-sess', '{"id":"gpt-6"}', 0.1, 11, 7, 0, 0, 0, 1767323055000, 1767323050000);
+CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+INSERT INTO message VALUES ('legacy_dup', 'ses_msg', 1767323060000, 1767323060000, '{"role":"assistant","modelID":"claude-haiku-4-5","cost":0.01,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}');
+INSERT INTO message VALUES ('legacy_sess_dup', 'ses_legacy_sess', 1767323061000, 1767323061000, '{"role":"assistant","modelID":"claude-haiku-4-5","cost":0.01,"tokens":{"input":2,"output":2,"reasoning":0,"cache":{"read":0,"write":0}}}');
+INSERT INTO message VALUES ('legacy_ok', 'ses_legacy_msg', 1767323062000, 1767323066000, '{"role":"assistant","modelID":"claude-haiku-4-5","cost":0.02,"tokens":{"input":7,"output":3,"reasoning":0,"cache":{"read":5,"write":2}},"path":{"cwd":"/work/legacy-msg"},"time":{"created":1767323060000,"completed":1767323065000}}');"#,
+        )?;
+        let out: Vec<UsageEvent> = [];
+        read_opencode_db(path, mut out);
+        assert out.len() == 3
+
+        let .Some(m) = find_event(out, "msg_a") else { assert false; return };
+        assert m.harness == .OpenCode
+        assert m.model == "claude-opus-4-6"
+        assert m.project == "/work/msg"
+        assert m.tokens.input_tokens == 100
+        assert m.tokens.output_tokens == 50
+        assert m.tokens.reasoning_tokens == 10
+        assert m.tokens.cache_read_tokens == 200
+        assert m.tokens.cache_write_tokens == 30
+        assert m.recorded_cost_usd == .Some(0.5)
+        assert m.cost_usd == 0.5
+        assert m.timestamp_ms == 1767323048000
+
+        let .Some(s) = find_event(out, "ses_legacy_sess") else { assert false; return };
+        assert s.model == "gpt-6"
+        assert s.project == "/work/legacy-sess"
+        assert s.tokens.input_tokens == 11
+        assert s.tokens.output_tokens == 7
+        assert s.recorded_cost_usd == .Some(0.1)
+        assert s.timestamp_ms == 1767323055000
+
+        let .Some(l) = find_event(out, "legacy_ok") else { assert false; return };
+        assert l.model == "claude-haiku-4-5"
+        assert l.project == "/work/legacy-msg"
+        assert l.tokens.input_tokens == 7
+        assert l.tokens.output_tokens == 3
+        assert l.tokens.cache_read_tokens == 5
+        assert l.tokens.cache_write_tokens == 2
+        assert l.recorded_cost_usd == .Some(0.02)
+        assert l.cost_usd == 0.02
+        assert l.timestamp_ms == 1767323065000
+
+        assert find_event(out, "legacy_dup") is .None
+        assert find_event(out, "legacy_sess_dup") is .None
+        assert find_event(out, "msg_user") is .None
+        assert find_event(out, "msg_zero") is .None
+    }
+}
+
+test "opencode reader returns gracefully for missing files, empty schemas, and invalid databases" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pulse-db-empty")?;
+        defer std.r#test.TempDir.close_quiet(move dir);
+
+        let missing = std.r#test.TempDir.join(dir, "missing.db")?;
+        let out: Vec<UsageEvent> = [];
+        read_opencode_db(missing, mut out);
+        assert out.len() == 0
+        assert !std.sys.Fs.exists(missing)?
+
+        let empty_path = std.r#test.TempDir.join(dir, "empty.db")?;
+        create_fixture_db(
+            empty_path,
+            "CREATE TABLE unrelated (id INTEGER); INSERT INTO unrelated VALUES (1);",
+        )?;
+        let out2: Vec<UsageEvent> = [];
+        read_opencode_db(empty_path, mut out2);
+        assert out2.len() == 0
+
+        let bad_path = std.r#test.TempDir.join(dir, "bad.db")?;
+        std.sys.write_text(bad_path, "not a sqlite database")?;
+        let out3: Vec<UsageEvent> = [];
+        read_opencode_db(bad_path, mut out3);
+        assert out3.len() == 0
+    }
+}
