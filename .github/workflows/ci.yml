@@ -72,6 +72,9 @@ jobs:
           export PATH="$HOME/.blood/bin:$PATH"
           blood --version
 
+      - name: Fetch dependencies
+        run: blood pkg fetch
+
       - name: Check
         run: blood check
 
