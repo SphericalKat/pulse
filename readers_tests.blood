@@ -27,6 +27,52 @@ priv fn create_fixture_db(path: str, sql: str) needs { std.sys.Fs } fails { bsql
     let _ = db.exec(sql)?;
 }
 
+priv layer NoWriteProbeFs(attempts: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        match how {
+            .Read | .ReadNonBlock | .ReadNonBlockNoFollow => std.sys.Fs.open(path, how)?,
+            _ => {
+                attempts.with_mutex { n => n = n + 1 }
+                fail std.sys.IoError { kind: .Denied, path: path.clone() }
+            },
+        }
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        match how {
+            .Read | .ReadNonBlock | .ReadNonBlockNoFollow => std.sys.Fs.open_mode_os(path, how, mode)?,
+            _ => {
+                attempts.with_mutex { n => n = n + 1 }
+                fail std.sys.IoError { kind: .Denied, path: path.to_str_lossy() }
+            },
+        }
+    }
+    fn write(path: str, _bytes: Vec<u8>) fails { std.sys.IoError } {
+        attempts.with_mutex { n => n = n + 1 }
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } {
+        attempts.with_mutex { n => n = n + 1 }
+        fail std.sys.IoError { kind: .Denied, path: "" }
+    }
+    fn write_at(_fd: std.os.Fd, _at: u64, _bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        attempts.with_mutex { n => n = n + 1 }
+        fail std.sys.IoError { kind: .Denied, path: "" }
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        attempts.with_mutex { n => n = n + 1 }
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+    fn rename(r#from: str, _to: str) fails { std.sys.IoError } {
+        attempts.with_mutex { n => n = n + 1 }
+        fail std.sys.IoError { kind: .Denied, path: r#from.clone() }
+    }
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } {
+        attempts.with_mutex { n => n = n + 1 }
+        fail std.sys.IoError { kind: .Denied, path: "" }
+    }
+    ..
+}
+
 test "claude jsonl parses usage, skips probe and synthetic lines, and ignores malformed lines" {
     let content = r#"{"message":{"model":"claude-sonnet-4-5","id":"msg_1","usage":{"input_tokens":100,"output_tokens":50,"cache_read_input_tokens":200,"cache_creation_input_tokens":30,"output_tokens_details":{"thinking_tokens":7}}},"timestamp":"2026-01-02T03:04:05Z","cwd":"/work/demo","requestId":"req_1","uuid":"u1"}
 {"message":{"usage":
@@ -152,12 +198,13 @@ test "codex plain and zstd jsonl subtract cached input and deduplicate cumulativ
 {"timestamp":"2026-01-02T03:04:07Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"cache_write_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":10,"total_tokens":1050},"total_token_usage":{"total_tokens":1050}}}}
 {"timestamp":"2026-01-02T03:04:08Z","type":"token_usage_record","payload":{"usage":{"input_tokens":2000,"cached_input_tokens":1500,"cache_write_input_tokens":0,"output_tokens":80,"reasoning_output_tokens":20,"total_tokens":2080},"thread_token_usage":{"total_tokens":3130}}}
 {"timestamp":"2026-01-02T03:04:08Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":2000,"cached_input_tokens":1500,"cache_write_input_tokens":0,"output_tokens":80,"reasoning_output_tokens":20,"total_tokens":2080},"total_token_usage":{"total_tokens":3130}}}}
-{"timestamp":"2026-01-02T03:04:09Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500,"cached_input_tokens":100,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":0,"total_tokens":520},"total_token_usage":{"total_tokens":3650}}}}"#;
+{"timestamp":"2026-01-02T03:04:09Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500,"cached_input_tokens":100,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":0,"total_tokens":520},"total_token_usage":{"total_tokens":3650}}}}
+{"timestamp":"2026-01-02T03:04:10Z","type":"event_msg","payload":{"type":"token_count","usage":{"input_tokens":300,"cached_input_tokens":50,"cache_write_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":310}}}"#;
         let path = std.r#test.TempDir.join(dir, "rollout.jsonl")?;
         std.sys.write_text(path, content)?;
         let out: Vec<UsageEvent> = [];
         read_jsonl_file(.Codex, path, mut out);
-        assert out.len() == 3
+        assert out.len() == 4
 
         let expected_ts: i64 = parse_timestamp_ms("2026-01-02T03:04:07Z") ?? 0i64;
         let .Some(e1) = find_event(out, "sess-1:1050") else { assert false; return };
@@ -182,13 +229,21 @@ test "codex plain and zstd jsonl subtract cached input and deduplicate cumulativ
         assert e3.tokens.output_tokens == 20
         assert e3.tokens.reasoning_tokens == 0
 
+        let expected_ts4: i64 = parse_timestamp_ms("2026-01-02T03:04:10Z") ?? 0i64;
+        let .Some(e4) = find_event(out, "sess-1:3960") else { assert false; return };
+        assert e4.tokens.input_tokens == 250
+        assert e4.tokens.cache_read_tokens == 50
+        assert e4.tokens.output_tokens == 10
+        assert e4.tokens.reasoning_tokens == 0
+        assert e4.timestamp_ms == expected_ts4
+
         let zpath = std.r#test.TempDir.join(dir, "rollout.jsonl.zst")?;
         let raw: [u8] = content;
         let compressed = std.compress.zstd.compress(raw);
         std.sys.Fs.write(zpath, compressed)?;
         let zout: Vec<UsageEvent> = [];
         read_zstd_jsonl_file(.Codex, zpath, mut zout);
-        assert zout.len() == 3
+        assert zout.len() == 4
         let .Some(z1) = find_event(zout, "sess-1:1050") else { assert false; return };
         assert z1.tokens.input_tokens == 600
         assert z1.tokens.cache_read_tokens == 400
@@ -198,6 +253,24 @@ test "codex plain and zstd jsonl subtract cached input and deduplicate cumulativ
         parse_zstd_jsonl_bytes(.Codex, "/tmp/bad.jsonl.zst", bad.view_of(), mut bout);
         assert bout.len() == 0
     }
+}
+
+test "codex malformed token usage does not advance cumulative state" {
+    let content = r#"{"timestamp":"2026-01-02T03:04:05Z","type":"session_meta","payload":{"session_id":"sess-bad","cwd":"/work/bad"}}
+{"timestamp":"2026-01-02T03:04:06Z","type":"turn_context","payload":{"model":"gpt-5-codex","cwd":"/work/bad"}}
+{"timestamp":"2026-01-02T03:04:07Z","type":"token_usage_record","payload":{"usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120},"thread_token_usage":{"total_tokens":120}}}
+{"timestamp":"2026-01-02T03:04:08Z","type":"token_usage_record","payload":{"usage":{"input_tokens":200,"output_tokens":"bad","total_tokens":300},"thread_token_usage":{"total_tokens":300}}}
+{"timestamp":"2026-01-02T03:04:09Z","type":"token_usage_record","payload":{"usage":{"input_tokens":200,"output_tokens":30,"total_tokens":300},"thread_token_usage":{"total_tokens":300}}}"#;
+    let raw: [u8] = content;
+    let state = StreamState.new();
+    let out: Vec<UsageEvent> = [];
+    let _ = parse_jsonl_chunk(.Codex, "/tmp/rollout.jsonl", raw, true, mut state, mut out);
+    assert out.len() == 2
+    assert state.cumulative_total == 300
+    let .Some(e2) = find_event(out, "sess-bad:300") else { assert false; return };
+    assert e2.model == "gpt-5-codex"
+    assert e2.tokens.input_tokens == 200
+    assert e2.tokens.output_tokens == 30
 }
 
 test "pi and dsh jsonl readers extract usage, recorded cost, and session context" {
@@ -309,6 +382,46 @@ INSERT INTO session_v2 VALUES ('ses_zero', '/work/zero', 'gpt-5-codex', 0.0, 0, 
         assert std.bytes.eq(before.view_of(), after.view_of())
         assert !std.sys.Fs.exists("${path}-wal")?
         assert !std.sys.Fs.exists("${path}-shm")?
+    }
+}
+
+test "opencode wal database reads events without creating sidecars" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pulse-db-wal")?;
+        defer std.r#test.TempDir.close_quiet(move dir);
+        let path = std.r#test.TempDir.join(dir, "wal.db")?;
+        create_fixture_db(
+            path,
+            r#"PRAGMA journal_mode=WAL;
+CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, model TEXT, cost REAL, tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER, time_updated INTEGER, time_created INTEGER);
+INSERT INTO session_v2 VALUES ('ses_wal', '/work/wal', 'claude-sonnet-4-5', 0.0, 120, 60, 5, 40, 10, 1767323045000, 1767323000000);
+PRAGMA wal_checkpoint(TRUNCATE);"#,
+        )?;
+        assert !std.sys.Fs.exists("${path}-shm")?
+        assert !std.sys.Fs.exists("${path}-wal")?
+        let before = std.sys.Fs.read(path)?;
+        let attempts = std.sync.Shared.new_mutex(0u64);
+        defer std.sync.Shared.release_mutex(move attempts);
+        let out: Vec<UsageEvent> = [];
+        provide { NoWriteProbeFs(attempts) } {
+            read_opencode_db(path, mut out);
+        }
+        assert attempts.with_mutex { n => n == 0 }
+        assert out.len() == 1
+        let .Some(w) = find_event(out, "ses_wal") else { assert false; return };
+        assert w.harness == .OpenCode
+        assert w.model == "claude-sonnet-4-5"
+        assert w.project == "/work/wal"
+        assert w.tokens.input_tokens == 120
+        assert w.tokens.output_tokens == 60
+        assert w.tokens.reasoning_tokens == 5
+        assert w.tokens.cache_read_tokens == 40
+        assert w.tokens.cache_write_tokens == 10
+        assert w.timestamp_ms == 1767323045000
+        assert !std.sys.Fs.exists("${path}-shm")?
+        assert !std.sys.Fs.exists("${path}-wal")?
+        let after = std.sys.Fs.read(path)?;
+        assert std.bytes.eq(before.view_of(), after.view_of())
     }
 }
 

@@ -399,21 +399,26 @@ priv fn parse_codex_line(
             return
         }
         if ptype == "token_count" {
-            let .Some(info) = p.opt_field("info")? else { return };
-            let usage_opt: Option<std.json.Cursor> = match info.opt_field("last_token_usage")? {
-                .Some(u) => .Some(u),
-                .None => match p.opt_field("usage")? {
+            let info_opt = p.opt_field("info")?;
+            let usage_opt: Option<std.json.Cursor> = match info_opt {
+                .Some(info) => match info.opt_field("last_token_usage")? {
                     .Some(u) => .Some(u),
-                    .None => info.opt_field("total_token_usage")?,
+                    .None => match p.opt_field("usage")? {
+                        .Some(u) => .Some(u),
+                        .None => info.opt_field("total_token_usage")?,
+                    },
                 },
+                .None => p.opt_field("usage")?,
             };
             let .Some(u) = usage_opt else { return };
             let cum: u64 = 0;
             let have_cum = false;
-            if (info.opt_field("total_token_usage")?) is .Some(total) {
-                if (total.opt_u64("total_tokens")?) is .Some(t) {
-                    cum = t;
-                    have_cum = true;
+            if info_opt is .Some(info) {
+                if (info.opt_field("total_token_usage")?) is .Some(total) {
+                    if (total.opt_u64("total_tokens")?) is .Some(t) {
+                        cum = t;
+                        have_cum = true;
+                    }
                 }
             }
             if !have_cum {
@@ -453,22 +458,25 @@ priv fn emit_codex_usage(
     if cum <= state.cumulative_total {
         return
     }
-    state.cumulative_total = cum;
     let cached = u.u64_or("cached_input_tokens", 0)?;
     let raw_in = u.u64_or("input_tokens", 0)?;
     let input = if raw_in >= cached { raw_in - cached } else { raw_in };
+    let output = u.u64_or("output_tokens", 0)?;
+    let cache_write = u.u64_or("cache_write_input_tokens", 0)?;
+    let reasoning = u.u64_or("reasoning_output_tokens", 0)?;
     let tokens = TokenCounts {
         input_tokens: input,
-        output_tokens: u.u64_or("output_tokens", 0)?,
+        output_tokens: output,
         cache_read_tokens: cached,
-        cache_write_tokens: u.u64_or("cache_write_input_tokens", 0)?,
-        reasoning_tokens: u.u64_or("reasoning_output_tokens", 0)?,
+        cache_write_tokens: cache_write,
+        reasoning_tokens: reasoning,
     };
     let prefix = if state.session_id.len() > 0 { state.session_id.clone() } else { path.clone() };
     let dedup = "$prefix:$cum";
     let ts = top_timestamp_ms(c)?;
     let model = state.current_model.clone();
     let project = state.current_project.clone();
+    state.cumulative_total = cum;
     let ev = build_usage_event(.Codex, ts, move model, move project, move dedup, tokens, .None);
     out.push(move ev);
 }

@@ -9,13 +9,27 @@ pub fn read_opencode_db(db_path: str, mut out: Vec<UsageEvent>) needs { std.sys.
     if !exists {
         return
     }
+    let shm_path = "${db_path}-shm";
+    let shm_exists = try {
+        std.sys.Fs.exists(shm_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+    if shm_exists {
+        read_opencode_db_file(db_path, mut out);
+        return
+    }
+    provide { NoCreateFs } {
+        read_opencode_db_file(db_path, mut out);
+    }
+}
+
+priv fn read_opencode_db_file(db_path: str, mut out: Vec<UsageEvent>) needs { std.sys.Fs } {
     let db = try {
         bsqlite.Database.open(db_path)?
     } catch {
         e => {
-            if !(e is .Busy) {
-                return
-            }
+            let _ = e;
             let bytes = try {
                 std.sys.Fs.read(db_path)?
             } catch {
@@ -419,4 +433,38 @@ priv fn legacy_message_model(c: std.json.Cursor) -> str fails { std.json.Bad } {
         return mid
     }
     opencode_message_model(c)?
+}
+
+priv layer NoCreateFs: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        match how {
+            .Read | .ReadNonBlock | .ReadNonBlockNoFollow => std.sys.Fs.open(path, how)?,
+            _ => fail std.sys.IoError { kind: .Denied, path: path.clone() },
+        }
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        match how {
+            .Read | .ReadNonBlock | .ReadNonBlockNoFollow => std.sys.Fs.open_mode_os(path, how, mode)?,
+            _ => fail std.sys.IoError { kind: .Denied, path: path.to_str_lossy() },
+        }
+    }
+    fn write(path: str, _bytes: Vec<u8>) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "" }
+    }
+    fn write_at(_fd: std.os.Fd, _at: u64, _bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "" }
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+    fn rename(r#from: str, _to: str) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: r#from.clone() }
+    }
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "" }
+    }
+    ..
 }
