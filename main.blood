@@ -1,13 +1,312 @@
 namespace pulse
 
-pub fn greet() -> str {
-    "hello from pulse\n"
+@derive(Eq, Show, Copy)
+pub enum CliCommand {
+    Today,
+    Daily,
+    Monthly,
+    Models,
+    Projects,
+    Harnesses,
+    Watch,
+    Help,
+    Version,
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+@derive(Eq, Show)
+pub struct CliArgs {
+    pub command: CliCommand,
+    pub filter: UsageFilter,
+    pub json: bool,
+    pub home_override: Option<str>,
 }
 
-test "greets" {
-    assert greet() == "hello from pulse\n"
+pub fn parse_cli_args(args: [str], today_date: str) -> Result<CliArgs, PulseError> {
+    let command = CliCommand.Daily;
+    let command_set = false;
+    let filter = UsageFilter.empty();
+    let json = false;
+    let home_override: Option<str> = .None;
+    let i: u64 = 0u64;
+    let n = args.len();
+    while i < n {
+        let arg = args[i];
+        if arg == "--help" || arg == "-h" {
+            return .Ok(CliArgs { command: .Help, filter, json: false, home_override: .None })
+        }
+        if arg == "--version" || arg == "-V" {
+            return .Ok(CliArgs { command: .Version, filter, json: false, home_override: .None })
+        }
+        if arg == "--json" {
+            json = true;
+            i = i + 1u64;
+            continue
+        }
+        if arg == "--harness" || arg == "-H" {
+            let value = next_flag_value(args, i, arg)?;
+            match parse_harness_kind(value) {
+                .Some(kind) => {
+                    filter.harness = .Some(kind);
+                },
+                .None => {
+                    return .Err(PulseError.InvalidArg { message: "unknown harness: $value" })
+                },
+            }
+            i = i + 2u64;
+            continue
+        }
+        if arg == "--since" {
+            let value = next_flag_value(args, i, arg)?;
+            filter.since = .Some(validated_date(value)?);
+            i = i + 2u64;
+            continue
+        }
+        if arg == "--until" {
+            let value = next_flag_value(args, i, arg)?;
+            filter.until = .Some(validated_date(value)?);
+            i = i + 2u64;
+            continue
+        }
+        if arg == "--project" {
+            let value = next_flag_value(args, i, arg)?;
+            filter.project_substr = .Some(value);
+            i = i + 2u64;
+            continue
+        }
+        if arg == "--model" {
+            let value = next_flag_value(args, i, arg)?;
+            filter.model_substr = .Some(value);
+            i = i + 2u64;
+            continue
+        }
+        if arg == "--home" {
+            let value = next_flag_value(args, i, arg)?;
+            home_override = .Some(value);
+            i = i + 2u64;
+            continue
+        }
+        if arg.len() > 0u64 && arg.byte(0u64) == 45u8 {
+            return .Err(PulseError.InvalidArg { message: "unknown option: $arg" })
+        }
+        if command_set {
+            return .Err(PulseError.InvalidArg { message: "unexpected argument: $arg" })
+        }
+        match parse_command(arg) {
+            .Some(cmd) => {
+                command = cmd;
+                command_set = true;
+            },
+            .None => {
+                return .Err(PulseError.InvalidArg { message: "unknown command: $arg" })
+            },
+        }
+        i = i + 1u64;
+    }
+    if command == .Today {
+        if filter.since.is_none() {
+            filter.since = .Some(today_date.clone());
+        }
+        if filter.until.is_none() {
+            filter.until = .Some(today_date.clone());
+        }
+    }
+    .Ok(CliArgs { command, filter, json, home_override })
+}
+
+pub fn help_text() -> str {
+    let out = "pulse - usage dashboard for coding agents\n\n";
+    out.push("Usage:\n");
+    out.push("  pulse [command] [options]\n\n");
+    out.push("Commands:\n");
+    out.push("  today        Show usage for today (UTC)\n");
+    out.push("  ${GroupBy.Daily.label()}        Show usage by day (default)\n");
+    out.push("  ${GroupBy.Monthly.label()}      Show usage by month\n");
+    out.push("  ${GroupBy.Model.label()}       Show usage by model\n");
+    out.push("  ${GroupBy.Project.label()}     Show usage by project\n");
+    out.push("  ${GroupBy.Harness.label()}    Show usage by harness\n");
+    out.push("  watch        Open the live dashboard (alias: tui)\n\n");
+    out.push("Options:\n");
+    out.push("  -H, --harness NAME   Only include one harness: ");
+    let harnesses = all_harnesses();
+    for i in 0..harnesses.len() {
+        if i > 0u64 {
+            out.push(", ");
+        }
+        out.push(harnesses[i].label());
+    }
+    out.push("\n");
+    out.push("      --since DATE     Include events on or after DATE (YYYY-MM-DD)\n");
+    out.push("      --until DATE     Include events on or before DATE (YYYY-MM-DD)\n");
+    out.push("      --project TEXT   Only include projects that contain TEXT\n");
+    out.push("      --model TEXT     Only include models that contain TEXT\n");
+    out.push("      --json           Print JSON instead of a table\n");
+    out.push("      --home DIR       Read harness data from DIR instead of your home directory\n");
+    out.push("  -h, --help           Show this help\n");
+    out.push("  -V, --version        Show the version\n\n");
+    out.push("Harnesses:\n");
+    for i in 0..harnesses.len() {
+        out.push("  ");
+        out.push(harnesses[i].label());
+        out.push(" - ");
+        out.push(harnesses[i].display_name());
+        out.push("\n");
+    }
+    out.push("\npulse reads harness files in read-only mode and never changes them.\n");
+    out
+}
+
+pub fn version_text() -> str {
+    "pulse v0.1.0\n"
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+    } {
+        run_cli()
+    }
+}
+
+priv fn run_cli() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+} {
+    let raw_args = std.os.args();
+    let today = date_from_timestamp_ms(std.time.wall_ns() / 1_000_000i64);
+    let parsed = parse_cli_args(raw_args.view_of(), today);
+    let args = match parsed {
+        .Ok(a) => a,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e.message()}");
+            return 1u8
+        },
+    };
+    let command = args.command;
+    match command {
+        .Help => if write_stdout(help_text()) { 0u8 } else { 1u8 },
+        .Version => if write_stdout(version_text()) { 0u8 } else { 1u8 },
+        .Watch => run_watch(args),
+        .Today | .Daily | .Monthly | .Models | .Projects | .Harnesses => run_summary(args),
+    }
+}
+
+priv fn run_summary(move args: CliArgs) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let CliArgs { command, filter, json, home_override } = move args;
+    let home = resolve_home(home_override);
+    let store = UsageStore.new(home);
+    let _ = store.scan_initial(filter.harness);
+    let summary = summarize(store.events_view(), filter, command_group_by(command));
+    let text = if json {
+        format_summary_json(summary)
+    } else {
+        format_summary_table(summary)
+    };
+    if write_stdout(text) { 0u8 } else { 1u8 }
+}
+
+priv fn run_watch(move args: CliArgs) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+} {
+    let CliArgs { command: _, filter, json: _, home_override } = move args;
+    let home = resolve_home(home_override);
+    let store = UsageStore.new(home);
+    let _ = store.scan_initial(filter.harness);
+    run_tui(move store, move filter)
+}
+
+priv fn command_group_by(command: CliCommand) -> GroupBy {
+    match command {
+        .Today | .Daily => .Daily,
+        .Monthly => .Monthly,
+        .Models => .Model,
+        .Projects => .Project,
+        .Harnesses => .Harness,
+        .Watch | .Help | .Version => .Daily,
+    }
+}
+
+priv fn parse_command(arg: str) -> Option<CliCommand> {
+    let key = std.text.ascii_lower_str(arg);
+    if key == "today" {
+        .Some(.Today)
+    } else if key == "daily" {
+        .Some(.Daily)
+    } else if key == "monthly" {
+        .Some(.Monthly)
+    } else if key == "models" {
+        .Some(.Models)
+    } else if key == "projects" {
+        .Some(.Projects)
+    } else if key == "harnesses" {
+        .Some(.Harnesses)
+    } else if key == "watch" || key == "tui" {
+        .Some(.Watch)
+    } else {
+        .None
+    }
+}
+
+priv fn next_flag_value(args: [str], at: u64, flag: str) -> Result<str, PulseError> {
+    if at + 1u64 >= args.len() {
+        .Err(PulseError.InvalidArg { message: "missing value for $flag" })
+    } else {
+        .Ok(args[at + 1u64].clone())
+    }
+}
+
+priv fn validated_date(value: str) -> Result<str, PulseError> {
+    if validate_iso_date(value) {
+        .Ok(value.clone())
+    } else {
+        .Err(PulseError.InvalidDate { value: value.clone() })
+    }
+}
+
+priv fn resolve_home(home_override: Option<str>) -> str needs { std.sys.Env } {
+    match home_override {
+        .Some(dir) => dir.clone(),
+        .None => match std.sys.Env.var_non_empty("HOME") {
+            .Some(home) => home,
+            .None => match std.sys.Env.var_non_empty("USERPROFILE") {
+                .Some(home) => home,
+                .None => ".",
+            },
+        },
+    }
+}
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
 }

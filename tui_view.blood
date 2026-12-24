@@ -1,0 +1,443 @@
+namespace pulse
+
+@derive(Eq, Show, Copy)
+pub enum TuiTab {
+    Overview,
+    Daily,
+    Models,
+    Projects,
+    Harnesses,
+}
+
+@derive(Eq, Show)
+pub enum TuiMsg {
+    SelectTab(TuiTab),
+    NextTab,
+    PrevTab,
+    MoveRow(i64),
+    Refresh,
+    FilesChanged(Vec<str>),
+    Quit,
+}
+
+pub struct DashboardState {
+    pub active_tab: TuiTab,
+    pub selected_row: u64,
+    pub filter: UsageFilter,
+    pub store: UsageStore,
+    pub daily: UsageSummary,
+    pub models: UsageSummary,
+    pub projects: UsageSummary,
+    pub harnesses: UsageSummary,
+    pub refresh_count: u64,
+}
+
+pub fn DashboardState.from_store(move store: UsageStore, move filter: UsageFilter) -> DashboardState {
+    let s = DashboardState {
+        active_tab: .Overview,
+        selected_row: 0u64,
+        filter,
+        store,
+        daily: empty_summary(.Daily),
+        models: empty_summary(.Model),
+        projects: empty_summary(.Project),
+        harnesses: empty_summary(.Harness),
+        refresh_count: 0u64,
+    };
+    s.recompute();
+    s
+}
+
+pub fn DashboardState.recompute(mut s: DashboardState) {
+    let daily = summarize(s.store.events_view(), s.filter, .Daily);
+    let models = summarize(s.store.events_view(), s.filter, .Model);
+    let projects = summarize(s.store.events_view(), s.filter, .Project);
+    let harnesses = summarize(s.store.events_view(), s.filter, .Harness);
+    s.daily = daily;
+    s.models = models;
+    s.projects = projects;
+    s.harnesses = harnesses;
+    let rows = s.active_row_count();
+    if rows == 0u64 {
+        s.selected_row = 0u64;
+    } else if s.selected_row >= rows {
+        s.selected_row = rows - 1u64;
+    }
+}
+
+pub fn draw_dashboard(s: DashboardState, mut v: tui.View<TuiMsg>) {
+    v.col_keyed("root", width: .Fill, height: .Fill, gap: 1) { v =>
+        tui.kit.status_bar(mut v, "status", "pulse v0.1.0", status_right(s));
+        tui.kit.tabs(mut v, "tabs", tab_items(), active_tab_index(s.active_tab));
+        v.box_keyed("body", width: .Fill, height: .Fill) { v =>
+            let tab = s.active_tab;
+            match tab {
+                .Overview => draw_overview(s, mut v),
+                .Daily => {
+                    let selected = s.selected_row;
+                    draw_table(s.daily, selected, "Date", mut v);
+                },
+                .Models => {
+                    let selected = s.selected_row;
+                    draw_table(s.models, selected, "Model", mut v);
+                },
+                .Projects => {
+                    let selected = s.selected_row;
+                    draw_table(s.projects, selected, "Project", mut v);
+                },
+                .Harnesses => {
+                    let selected = s.selected_row;
+                    draw_table(s.harnesses, selected, "Harness", mut v);
+                },
+            }
+        }
+        tui.kit.key_hints(mut v, "hints", key_hints());
+    }
+}
+
+pub fn update_dashboard(mut s: DashboardState, move msg: TuiMsg) -> tui.Action needs { std.sys.Fs } {
+    match move msg {
+        .SelectTab(tab) => {
+            s.active_tab = tab;
+            s.selected_row = 0u64;
+            .Redraw
+        },
+        .NextTab => {
+            let next = (active_tab_index(s.active_tab) + 1u64) % 5u64;
+            s.active_tab = tab_from_index(next);
+            s.selected_row = 0u64;
+            .Redraw
+        },
+        .PrevTab => {
+            let cur = active_tab_index(s.active_tab);
+            let prev = if cur == 0u64 { 4u64 } else { cur - 1u64 };
+            s.active_tab = tab_from_index(prev);
+            s.selected_row = 0u64;
+            .Redraw
+        },
+        .MoveRow(delta) => {
+            s.move_selection(delta);
+            .Redraw
+        },
+        .Refresh => {
+            let _ = s.store.refresh_incremental(s.filter.harness);
+            s.recompute();
+            s.refresh_count = s.refresh_count + 1u64;
+            .Redraw
+        },
+        .FilesChanged(paths) => {
+            let _ = s.store.apply_changed_paths(paths.view_of(), s.filter.harness);
+            s.recompute();
+            s.refresh_count = s.refresh_count + 1u64;
+            .Redraw
+        },
+        .Quit => .Quit,
+    }
+}
+
+pub fn handle_dashboard_key(ev: terminal.Event) -> Option<TuiMsg> {
+    if tui.matches_chord(tui.chord('q', 0), ev) {
+        return .Some(.Quit)
+    }
+    if tui.matches_chord(tui.chord('r', 0), ev) {
+        return .Some(.Refresh)
+    }
+    if tui.matches_chord(tui.chord('1', 0), ev) {
+        return .Some(.SelectTab(.Overview))
+    }
+    if tui.matches_chord(tui.chord('2', 0), ev) {
+        return .Some(.SelectTab(.Daily))
+    }
+    if tui.matches_chord(tui.chord('3', 0), ev) {
+        return .Some(.SelectTab(.Models))
+    }
+    if tui.matches_chord(tui.chord('4', 0), ev) {
+        return .Some(.SelectTab(.Projects))
+    }
+    if tui.matches_chord(tui.chord('5', 0), ev) {
+        return .Some(.SelectTab(.Harnesses))
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev) {
+        return .Some(.PrevTab)
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
+        return .Some(.NextTab)
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0), ev)
+        || tui.matches_chord(tui.chord(']', 0), ev) {
+        return .Some(.NextTab)
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev)
+        || tui.matches_chord(tui.chord('[', 0), ev) {
+        return .Some(.PrevTab)
+    }
+    if tui.matches_chord(tui.chord('j', 0), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) {
+        return .Some(.MoveRow(1i64))
+    }
+    if tui.matches_chord(tui.chord('k', 0), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) {
+        return .Some(.MoveRow(-1i64))
+    }
+    .None
+}
+
+pub fn run_tui(
+    move store: UsageStore,
+    move filter: UsageFilter,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+} {
+    let cfg = tui.RunConfig { title: "pulse", tick_ms: 0u64 };
+    let rt = tui.Runtime.new<TuiMsg>(100u16, 30u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), cfg);
+    let wake = terminal.WakeChannel.open();
+    defer terminal.WakeChannel.close(move wake);
+    let waker = wake.waker();
+    let inbox = std.sync.Channel.new<TuiMsg>(32u64);
+    defer std.sync.Channel.release(move inbox);
+    let stop = std.sync.Atomic.new<bool>(false);
+    let sink = inbox.sink();
+    defer std.sync.Sink.release(move sink);
+    let state = DashboardState.from_store(move store, move filter);
+    let home_dir = state.store.home_dir.clone();
+    let status: i32 = 0i32;
+    scope {
+        let watcher_task = fork {
+            match LiveWatcher.open(home_dir) {
+                .Err(_) => 0u8,
+                .Ok(lw) => {
+                    defer LiveWatcher.close(move lw);
+                    while !stop.load(std.sync.Ordering.Acquire) {
+                        let changed = lw.poll_paths(250u64);
+                        if changed.len() > 0u64 {
+                            if sink.try_send(TuiMsg.FilesChanged(move changed)).is_ok() {
+                                let _ = waker.wake();
+                            }
+                        }
+                    }
+                    0u8
+                },
+            }
+        };
+        status = tui.run(
+            mut rt,
+            mut state,
+            cfg,
+            wake,
+            inbox,
+            { mut s, mut v => draw_dashboard(s, mut v) },
+            { mut s, move msg => update_dashboard(mut s, move msg) },
+            { mut s, ev, _rx => match handle_dashboard_key(ev) {
+                .Some(msg) => update_dashboard(mut s, move msg),
+                .None => tui.Action.None,
+            } },
+        );
+        stop.store(true, std.sync.Ordering.Release);
+        std.sync.Channel.close(inbox);
+        std.tasks.Task.join_ok(move watcher_task);
+    }
+    if status == 0i32 { 0u8 } else { 1u8 }
+}
+
+priv fn empty_summary(group_by: GroupBy) -> UsageSummary {
+    let events = Vec.new<UsageEvent>();
+    summarize(events.view_of(), UsageFilter.empty(), group_by)
+}
+
+priv fn active_tab_index(tab: TuiTab) -> u64 {
+    match tab {
+        .Overview => 0u64,
+        .Daily => 1u64,
+        .Models => 2u64,
+        .Projects => 3u64,
+        .Harnesses => 4u64,
+    }
+}
+
+priv fn tab_from_index(idx: u64) -> TuiTab {
+    match idx {
+        0u64 => .Overview,
+        1u64 => .Daily,
+        2u64 => .Models,
+        3u64 => .Projects,
+        _ => .Harnesses,
+    }
+}
+
+priv fn DashboardState.active_row_count(s: DashboardState) -> u64 {
+    match s.active_tab {
+        .Overview => 0u64,
+        .Daily => s.daily.rows.len(),
+        .Models => s.models.rows.len(),
+        .Projects => s.projects.rows.len(),
+        .Harnesses => s.harnesses.rows.len(),
+    }
+}
+
+priv fn DashboardState.move_selection(mut s: DashboardState, delta: i64) {
+    let rows = s.active_row_count();
+    if rows == 0u64 {
+        s.selected_row = 0u64;
+        return
+    }
+    let next = s.selected_row.to_i64() + delta;
+    if next <= 0i64 {
+        s.selected_row = 0u64;
+    } else if next >= rows.to_i64() {
+        s.selected_row = rows - 1u64;
+    } else {
+        s.selected_row = next.to_u64();
+    }
+}
+
+priv fn status_right(s: DashboardState) -> str {
+    let cost = format_usd(s.daily.total_cost_usd);
+    let tokens = format_tokens_human(s.daily.total_tokens);
+    let pct = format_pct(s.daily.total_cache_hit_pct);
+    "Cost $cost  Tokens $tokens  Cache $pct"
+}
+
+priv fn tab_items() -> Vec<tui.kit.TabItem> {
+    let items = Vec.with_capacity<tui.kit.TabItem>(5u64);
+    items.push(tui.kit.TabItem { label: "1 Overview" });
+    items.push(tui.kit.TabItem { label: "2 Daily" });
+    items.push(tui.kit.TabItem { label: "3 Models" });
+    items.push(tui.kit.TabItem { label: "4 Projects" });
+    items.push(tui.kit.TabItem { label: "5 Harnesses" });
+    items
+}
+
+priv fn key_hints() -> Vec<tui.kit.KeyHint> {
+    let hints = Vec.with_capacity<tui.kit.KeyHint>(4u64);
+    hints.push(tui.kit.KeyHint { key: "1-5/Tab", label: "View" });
+    hints.push(tui.kit.KeyHint { key: "j/k", label: "Navigate" });
+    hints.push(tui.kit.KeyHint { key: "r", label: "Refresh" });
+    hints.push(tui.kit.KeyHint { key: "q", label: "Quit" });
+    hints
+}
+
+priv fn draw_overview(s: DashboardState, mut v: tui.View<TuiMsg>) {
+    let cost = format_usd(s.daily.total_cost_usd);
+    let tokens = format_tokens_human(s.daily.total_tokens);
+    let pct = format_pct(s.daily.total_cache_hit_pct);
+    let reqs = "${s.daily.total_events}";
+    v.col_keyed("overview", width: .Fill, height: .Fill, gap: 1) { v =>
+        v.row_keyed("cards", width: .Fill, gap: 1) { v =>
+            draw_card("card_cost", "Total Cost", cost, mut v);
+            draw_card("card_tokens", "Total Tokens", tokens, mut v);
+            draw_card("card_cache", "Cache Hit Rate", pct, mut v);
+            draw_card("card_reqs", "Requests", reqs, mut v);
+        }
+        v.row_keyed("lists", width: .Fill, height: .Fill, gap: 1) { v =>
+            tui.kit.panel(mut v, "top_models", "Top Models", width: .Fill, height: .Fill) { v =>
+                draw_top_models(s.models, mut v);
+            }
+            tui.kit.panel(mut v, "recent_days", "Recent Days", width: .Fill, height: .Fill) { v =>
+                draw_recent_days(s.daily, mut v);
+            }
+        }
+    }
+}
+
+priv fn draw_card(key: str, title: str, value: str, mut v: tui.View<TuiMsg>) {
+    let th = v.theme();
+    tui.kit.card(mut v, key, width: .Fill, height: .fixed(4)) { v =>
+        v.text(title, height: .fixed(1), foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+        v.text(value, height: .fixed(1), foreground: th.text.foreground, attributes: th.text.attributes, bold: true)
+    }
+}
+
+priv fn draw_top_models(summary: UsageSummary, mut v: tui.View<TuiMsg>) {
+    let th = v.theme();
+    let count = if summary.rows.len() > 8u64 { 8u64 } else { summary.rows.len() };
+    if count == 0u64 {
+        v.text("No usage events yet.", foreground: th.quiet.foreground, dim: true);
+        return
+    }
+    for i in 0..count {
+        let row = summary.rows[i];
+        v.indexed(i) { v =>
+            v.row_keyed("line", width: .Fill, height: .fixed(1), gap: 1) { v =>
+                v.text_untrusted(row.key, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+                v.text(format_tokens_human(row.total_tokens), width: .fixed(8), height: .fixed(1), align: .End, foreground: th.quiet.foreground)
+                v.text(format_usd(row.cost_usd), width: .fixed(10), height: .fixed(1), align: .End, foreground: th.accent.foreground)
+            }
+        }
+    }
+}
+
+priv fn draw_recent_days(summary: UsageSummary, mut v: tui.View<TuiMsg>) {
+    let th = v.theme();
+    let count = if summary.rows.len() > 8u64 { 8u64 } else { summary.rows.len() };
+    if count == 0u64 {
+        v.text("No usage events yet.", foreground: th.quiet.foreground, dim: true);
+        return
+    }
+    for i in 0..count {
+        let row = summary.rows[i];
+        v.indexed(i) { v =>
+            v.row_keyed("line", width: .Fill, height: .fixed(1), gap: 1) { v =>
+                v.text_untrusted(row.key, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+                v.text(format_tokens_human(row.total_tokens), width: .fixed(8), height: .fixed(1), align: .End, foreground: th.quiet.foreground)
+                v.text(format_usd(row.cost_usd), width: .fixed(10), height: .fixed(1), align: .End, foreground: th.accent.foreground)
+            }
+        }
+    }
+}
+
+priv fn table_max_tokens(summary: UsageSummary) -> u64 {
+    let best = 0u64;
+    for i in 0..summary.rows.len() {
+        let t = summary.rows[i].total_tokens;
+        if t > best {
+            best = t;
+        }
+    }
+    best
+}
+
+priv fn draw_table(summary: UsageSummary, selected_row: u64, label_header: str, mut v: tui.View<TuiMsg>) {
+    let th = v.theme();
+    let max_tokens = table_max_tokens(summary);
+    let visible = if v.height() > 8u16 { (v.height() - 8u16).to_u64() } else { 4u64 };
+    let offset = if selected_row >= visible { selected_row - visible + 1u64 } else { 0u64 };
+    v.col_keyed("table", width: .Fill, height: .Fill) { v =>
+        v.row_keyed("header", width: .Fill, height: .fixed(1), gap: 2, background: th.raised) { v =>
+            v.text(label_header, width: .Fill, height: .fixed(1), foreground: th.quiet.foreground, bold: true)
+            v.text("Reqs", width: .fixed(6), height: .fixed(1), align: .End, foreground: th.quiet.foreground, bold: true)
+            v.text("Tokens", width: .fixed(8), height: .fixed(1), align: .End, foreground: th.quiet.foreground, bold: true)
+            v.text("Cache%", width: .fixed(7), height: .fixed(1), align: .End, foreground: th.quiet.foreground, bold: true)
+            v.text("Cost", width: .fixed(10), height: .fixed(1), align: .End, foreground: th.quiet.foreground, bold: true)
+            v.text("Share", width: .fixed(10), height: .fixed(1), foreground: th.quiet.foreground, bold: true)
+        }
+        if summary.rows.len() == 0u64 {
+            v.text("No usage events match the active filter.", foreground: th.quiet.foreground, dim: true);
+        } else {
+            v.scroll("rows", width: .Fill, height: .Fill, offset_y: offset.to_u32(), scrollbar: true) { v =>
+                for i in 0..summary.rows.len() {
+                    let row = summary.rows[i];
+                    let is_sel = i == selected_row;
+                    let row_bg = if is_sel { th.selected } else { tui.Color.default() };
+                    v.indexed(i) { v =>
+                        v.row_keyed("row", width: .Fill, height: .fixed(1), gap: 2, background: row_bg) { v =>
+                            v.text_untrusted(row.key, width: .Fill, height: .fixed(1), foreground: th.text.foreground)
+                            v.text("${row.event_count}", width: .fixed(6), height: .fixed(1), align: .End, foreground: th.text.foreground)
+                            v.text(format_tokens_human(row.total_tokens), width: .fixed(8), height: .fixed(1), align: .End, foreground: th.text.foreground)
+                            v.text(format_pct(row.cache_hit_pct), width: .fixed(7), height: .fixed(1), align: .End, foreground: th.text.foreground)
+                            v.text(format_usd(row.cost_usd), width: .fixed(10), height: .fixed(1), align: .End, foreground: th.accent.foreground)
+                            v.text(format_bar(row.total_tokens.to_f64(), max_tokens.to_f64(), 10u64), width: .fixed(10), height: .fixed(1), foreground: th.accent.foreground)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

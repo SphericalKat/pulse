@@ -1,0 +1,266 @@
+namespace pulse
+
+pub fn format_tokens_human(n: u64) -> str {
+    if n < 1_000u64 {
+        return "${n}"
+    }
+    if n < 1_000_000u64 {
+        if rounds_to_next_unit(n, 1_000u64) {
+            return format_scaled_tenths(n, 1_000_000u64, "M")
+        }
+        return format_scaled_tenths(n, 1_000u64, "K")
+    }
+    if n < 1_000_000_000u64 {
+        if rounds_to_next_unit(n, 1_000_000u64) {
+            return format_scaled_tenths(n, 1_000_000_000u64, "B")
+        }
+        return format_scaled_tenths(n, 1_000_000u64, "M")
+    }
+    format_scaled_tenths(n, 1_000_000_000u64, "B")
+}
+
+pub fn format_usd(amount: f64) -> str {
+    if !std.f64.is_finite(amount) || amount <= 0.0 {
+        return "$$0.00"
+    }
+    let out = "$$";
+    if amount < 0.01 {
+        let scaled = (amount * 10_000.0 + 0.5).to_u64();
+        push_fixed_decimals(mut out, scaled, 4u64);
+    } else {
+        let scaled = (amount * 100.0 + 0.5).to_u64();
+        push_fixed_decimals(mut out, scaled, 2u64);
+    }
+    out
+}
+
+pub fn format_pct(pct: f64) -> str {
+    let bounded = if !std.f64.is_finite(pct) || pct < 0.0 {
+        0.0
+    } else if pct > 100.0 {
+        100.0
+    } else {
+        pct
+    };
+    let tenths = (bounded * 10.0 + 0.5).to_u64();
+    let out = "";
+    std.text.push_u64(mut out, tenths / 10u64);
+    out.push(".");
+    std.text.push_u64(mut out, tenths % 10u64);
+    out.push("%");
+    out
+}
+
+pub fn format_bar(value: f64, max_value: f64, width: u64) -> str {
+    let out = "";
+    let filled = bar_filled(value, max_value, width);
+    for i in 0..width {
+        if i < filled {
+            out.push("█");
+        } else {
+            out.push("░");
+        }
+    }
+    out
+}
+
+pub fn format_summary_table(summary: UsageSummary) -> str {
+    if summary.rows.len() == 0u64 {
+        return "No usage events match the active filter.\n"
+    }
+    let headers = summary_headers(summary.group_by);
+    let widths = column_widths(summary, headers.view_of());
+    let out = "";
+    push_cells(mut out, headers.view_of(), widths.view_of());
+    let rule = std.text.repeat("-", table_width(widths.view_of()));
+    out.push(rule);
+    out.push("\n");
+    let max_tokens = max_row_tokens(summary);
+    for i in 0..summary.rows.len() {
+        let row = summary.rows[i];
+        let cells = row_cells(row, max_tokens);
+        push_cells(mut out, cells.view_of(), widths.view_of());
+    }
+    out.push(rule);
+    out.push("\n");
+    let total_cells = total_row_cells(summary);
+    push_cells(mut out, total_cells.view_of(), widths.view_of());
+    out
+}
+
+pub fn format_summary_json(summary: UsageSummary) -> str {
+    let out = std.json.encode_pretty(summary);
+    out.push("\n");
+    out
+}
+
+priv fn rounds_to_next_unit(n: u64, unit: u64) -> bool {
+    let rem = n % unit;
+    (rem * 10u64 + unit / 2u64) / unit >= 10u64
+}
+
+priv fn format_scaled_tenths(n: u64, unit: u64, suffix: str) -> str {
+    let whole = n / unit;
+    let rem = n % unit;
+    let rounded = (rem * 10u64 + unit / 2u64) / unit;
+    let carry = rounded >= 10u64;
+    let out = "";
+    std.text.push_u64(mut out, if carry { whole + 1u64 } else { whole });
+    if !carry && rounded != 0u64 {
+        out.push(".");
+        std.text.push_u64(mut out, rounded);
+    }
+    out.push(suffix);
+    out
+}
+
+priv fn push_fixed_decimals(mut out: str, scaled: u64, decimals: u64) {
+    let divisor = if decimals == 4u64 { 10_000u64 } else { 100u64 };
+    let whole = scaled / divisor;
+    let frac = scaled % divisor;
+    std.text.push_u64(mut out, whole);
+    out.push(".");
+    std.text.push_u64_pad_start(mut out, frac, decimals, std.text.Char(48u32));
+}
+
+priv fn bar_filled(value: f64, max_value: f64, width: u64) -> u64 {
+    if width == 0u64
+        || !std.f64.is_finite(value)
+        || !std.f64.is_finite(max_value)
+        || max_value <= 0.0
+        || value <= 0.0 {
+        return 0u64
+    }
+    let ratio = value / max_value;
+    let bounded = if ratio > 1.0 { 1.0 } else { ratio };
+    let filled = (bounded * width.to_f64() + 0.5).to_u64();
+    if filled > width { width } else { filled }
+}
+
+priv fn summary_headers(group_by: GroupBy) -> Vec<str> {
+    let headers = Vec.with_capacity<str>(10u64);
+    headers.push(match group_by {
+        .Daily => "Date",
+        .Monthly => "Month",
+        .Model => "Model",
+        .Project => "Project",
+        .Harness => "Harness",
+    });
+    headers.push("Reqs");
+    headers.push("Input");
+    headers.push("Output");
+    headers.push("Cache Read");
+    headers.push("Cache Write");
+    headers.push("Total");
+    headers.push("Cache%");
+    headers.push("Cost");
+    headers.push("Bar");
+    headers
+}
+
+priv fn column_widths(summary: UsageSummary, headers: [str]) -> Vec<u64> {
+    let widths = Vec.with_capacity<u64>(headers.len());
+    for i in 0..headers.len() {
+        widths.push(headers[i].len());
+    }
+    for i in 0..summary.rows.len() {
+        let row = summary.rows[i];
+        widen(mut widths, 0u64, row.key.len());
+        widen(mut widths, 1u64, "${row.event_count}".len());
+        widen(mut widths, 2u64, format_tokens_human(row.tokens.input_tokens).len());
+        widen(mut widths, 3u64, format_tokens_human(row.tokens.output_tokens).len());
+        widen(mut widths, 4u64, format_tokens_human(row.tokens.cache_read_tokens).len());
+        widen(mut widths, 5u64, format_tokens_human(row.tokens.cache_write_tokens).len());
+        widen(mut widths, 6u64, format_tokens_human(row.total_tokens).len());
+        widen(mut widths, 7u64, format_pct(row.cache_hit_pct).len());
+        widen(mut widths, 8u64, format_usd(row.cost_usd).len());
+    }
+    widen(mut widths, 0u64, "TOTAL".len());
+    widen(mut widths, 1u64, "${summary.total_events}".len());
+    widen(mut widths, 2u64, format_tokens_human(summary.total_tokens_detail.input_tokens).len());
+    widen(mut widths, 3u64, format_tokens_human(summary.total_tokens_detail.output_tokens).len());
+    widen(mut widths, 4u64, format_tokens_human(summary.total_tokens_detail.cache_read_tokens).len());
+    widen(mut widths, 5u64, format_tokens_human(summary.total_tokens_detail.cache_write_tokens).len());
+    widen(mut widths, 6u64, format_tokens_human(summary.total_tokens).len());
+    widen(mut widths, 7u64, format_pct(summary.total_cache_hit_pct).len());
+    widen(mut widths, 8u64, format_usd(summary.total_cost_usd).len());
+    widen(mut widths, 9u64, 12u64);
+    widths
+}
+
+priv fn widen(mut widths: Vec<u64>, idx: u64, width: u64) {
+    if idx < widths.len() && width > widths[idx] {
+        widths[idx] = width;
+    }
+}
+
+priv fn max_row_tokens(summary: UsageSummary) -> u64 {
+    let best = 0u64;
+    for i in 0..summary.rows.len() {
+        let t = summary.rows[i].total_tokens;
+        if t > best {
+            best = t;
+        }
+    }
+    best
+}
+
+priv fn row_cells(row: BucketRow, max_tokens: u64) -> Vec<str> {
+    let cells = Vec.with_capacity<str>(10u64);
+    cells.push(row.key.clone());
+    cells.push("${row.event_count}");
+    cells.push(format_tokens_human(row.tokens.input_tokens));
+    cells.push(format_tokens_human(row.tokens.output_tokens));
+    cells.push(format_tokens_human(row.tokens.cache_read_tokens));
+    cells.push(format_tokens_human(row.tokens.cache_write_tokens));
+    cells.push(format_tokens_human(row.total_tokens));
+    cells.push(format_pct(row.cache_hit_pct));
+    cells.push(format_usd(row.cost_usd));
+    cells.push(format_bar(row.total_tokens.to_f64(), max_tokens.to_f64(), 12u64));
+    cells
+}
+
+priv fn total_row_cells(summary: UsageSummary) -> Vec<str> {
+    let cells = Vec.with_capacity<str>(10u64);
+    cells.push("TOTAL");
+    cells.push("${summary.total_events}");
+    cells.push(format_tokens_human(summary.total_tokens_detail.input_tokens));
+    cells.push(format_tokens_human(summary.total_tokens_detail.output_tokens));
+    cells.push(format_tokens_human(summary.total_tokens_detail.cache_read_tokens));
+    cells.push(format_tokens_human(summary.total_tokens_detail.cache_write_tokens));
+    cells.push(format_tokens_human(summary.total_tokens));
+    cells.push(format_pct(summary.total_cache_hit_pct));
+    cells.push(format_usd(summary.total_cost_usd));
+    cells.push(format_bar(summary.total_tokens.to_f64(), summary.total_tokens.to_f64(), 12u64));
+    cells
+}
+
+priv fn table_width(widths: [u64]) -> u64 {
+    let total = 0u64;
+    for i in 0..widths.len() {
+        total = total + widths[i];
+    }
+    total + 2u64 * (widths.len() - 1u64)
+}
+
+priv fn push_cells(mut out: str, cells: [str], widths: [u64]) {
+    let n = cells.len();
+    for i in 0..n {
+        if i > 0u64 {
+            out.push("  ");
+        }
+        let is_last = i + 1u64 == n;
+        if i == 0u64 {
+            if is_last {
+                out.push(cells[i]);
+            } else {
+                std.text.push_pad_end(mut out, cells[i], widths[i], std.text.Char(32u32));
+            }
+        } else if is_last {
+            out.push(cells[i]);
+        } else {
+            std.text.push_pad_start(mut out, cells[i], widths[i], std.text.Char(32u32));
+        }
+    }
+    out.push("\n");
+}

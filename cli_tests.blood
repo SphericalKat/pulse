@@ -1,0 +1,380 @@
+namespace pulse
+
+priv fn cli_tok(input: u64, output: u64, cache_read: u64, cache_write: u64) -> TokenCounts {
+    TokenCounts {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        reasoning_tokens: 0u64,
+    }
+}
+
+priv fn cli_event(
+    harness: HarnessKind,
+    date: str,
+    model: str,
+    project: str,
+    dedup_id: str,
+    tokens: TokenCounts,
+    cost_usd: f64,
+) -> UsageEvent {
+    UsageEvent {
+        harness,
+        timestamp_ms: 0i64,
+        date: date.clone(),
+        model: model.clone(),
+        project: project.clone(),
+        dedup_id: dedup_id.clone(),
+        tokens,
+        recorded_cost_usd: .None,
+        cost_usd,
+    }
+}
+
+priv fn cli_key(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+priv fn cli_append_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?;
+    defer std.sys.Fs.close_quiet(move fd);
+    let bytes: [u8] = text;
+    std.sys.Fs.write_all(fd, bytes)?;
+}
+
+priv fn cli_list_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let opts = walk.Options.new([root.clone()]);
+    opts.hidden = true;
+    opts.no_ignore = true;
+    opts.gitignore = walk.GitIgnorePolicy.Never;
+    opts.enter_git = false;
+    opts.sorted = true;
+    opts.max_depth = 0;
+    let w = walk.Walk.new(opts);
+    let out = Vec.new<str>();
+    while w.next() is .Some(entry) {
+        if entry.kind is .File {
+            out.push(entry.rel.clone());
+        }
+    }
+    out
+}
+
+priv fn cli_same_files(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "parse_cli_args parses commands, filters, defaults, and errors" {
+    let today = "2026-12-24";
+    let no_args: Vec<str> = [];
+    let .Ok(def) = parse_cli_args(no_args.view_of(), today) else { assert false; return };
+    assert def.command == .Daily
+    assert def.filter == UsageFilter.empty()
+    assert !def.json
+    assert def.home_override is .None
+
+    let today_args: Vec<str> = ["today"];
+    let .Ok(today_parsed) = parse_cli_args(today_args.view_of(), today) else { assert false; return };
+    assert today_parsed.command == .Today
+    assert today_parsed.filter.since == .Some("2026-12-24")
+    assert today_parsed.filter.until == .Some("2026-12-24")
+
+    let today_since_args: Vec<str> = ["today", "--since", "2026-01-01"];
+    let .Ok(today_since) = parse_cli_args(today_since_args.view_of(), today) else { assert false; return };
+    assert today_since.filter.since == .Some("2026-01-01")
+    assert today_since.filter.until == .Some("2026-12-24")
+
+    let monthly_args: Vec<str> = ["monthly"];
+    let .Ok(monthly) = parse_cli_args(monthly_args.view_of(), today) else { assert false; return };
+    assert monthly.command == .Monthly
+
+    let models_args: Vec<str> = ["models"];
+    let .Ok(models) = parse_cli_args(models_args.view_of(), today) else { assert false; return };
+    assert models.command == .Models
+
+    let projects_args: Vec<str> = ["projects"];
+    let .Ok(projects) = parse_cli_args(projects_args.view_of(), today) else { assert false; return };
+    assert projects.command == .Projects
+
+    let harnesses_args: Vec<str> = ["harnesses"];
+    let .Ok(harnesses) = parse_cli_args(harnesses_args.view_of(), today) else { assert false; return };
+    assert harnesses.command == .Harnesses
+
+    let watch_args: Vec<str> = ["watch"];
+    let .Ok(watch) = parse_cli_args(watch_args.view_of(), today) else { assert false; return };
+    assert watch.command == .Watch
+
+    let tui_args: Vec<str> = ["tui"];
+    let .Ok(tui_alias) = parse_cli_args(tui_args.view_of(), today) else { assert false; return };
+    assert tui_alias.command == .Watch
+
+    let harness_args: Vec<str> = ["daily", "--harness", "claude"];
+    let .Ok(harness) = parse_cli_args(harness_args.view_of(), today) else { assert false; return };
+    assert harness.filter.harness == .Some(.Claude)
+
+    let short_harness_args: Vec<str> = ["-H", "codex"];
+    let .Ok(short_harness) = parse_cli_args(short_harness_args.view_of(), today) else { assert false; return };
+    assert short_harness.filter.harness == .Some(.Codex)
+
+    let bad_harness_args: Vec<str> = ["--harness", "bogus"];
+    let .Err(bad_harness) = parse_cli_args(bad_harness_args.view_of(), today) else { assert false; return };
+    assert bad_harness == PulseError.InvalidArg { message: "unknown harness: bogus" }
+
+    let range_args: Vec<str> = ["daily", "--since", "2026-01-01", "--until", "2026-01-31"];
+    let .Ok(range) = parse_cli_args(range_args.view_of(), today) else { assert false; return };
+    assert range.filter.since == .Some("2026-01-01")
+    assert range.filter.until == .Some("2026-01-31")
+
+    let bad_since_args: Vec<str> = ["--since", "2026-13-40"];
+    let .Err(bad_since) = parse_cli_args(bad_since_args.view_of(), today) else { assert false; return };
+    assert bad_since == PulseError.InvalidDate { value: "2026-13-40" }
+
+    let bad_until_args: Vec<str> = ["--until", "2026-02-30"];
+    let .Err(bad_until) = parse_cli_args(bad_until_args.view_of(), today) else { assert false; return };
+    assert bad_until == PulseError.InvalidDate { value: "2026-02-30" }
+
+    let filter_args: Vec<str> = [
+        "models",
+        "--project",
+        "alpha",
+        "--model",
+        "sonnet",
+        "--json",
+        "--home",
+        "/tmp/pulse-home",
+    ];
+    let .Ok(filtered) = parse_cli_args(filter_args.view_of(), today) else { assert false; return };
+    assert filtered.command == .Models
+    assert filtered.filter.project_substr == .Some("alpha")
+    assert filtered.filter.model_substr == .Some("sonnet")
+    assert filtered.json
+    assert filtered.home_override == .Some("/tmp/pulse-home")
+
+    let help_args: Vec<str> = ["--help"];
+    let .Ok(help) = parse_cli_args(help_args.view_of(), today) else { assert false; return };
+    assert help.command == .Help
+
+    let short_help_args: Vec<str> = ["-h"];
+    let .Ok(short_help) = parse_cli_args(short_help_args.view_of(), today) else { assert false; return };
+    assert short_help.command == .Help
+
+    let version_args: Vec<str> = ["--version"];
+    let .Ok(version) = parse_cli_args(version_args.view_of(), today) else { assert false; return };
+    assert version.command == .Version
+
+    let short_version_args: Vec<str> = ["-V"];
+    let .Ok(short_version) = parse_cli_args(short_version_args.view_of(), today) else { assert false; return };
+    assert short_version.command == .Version
+
+    let unknown_flag_args: Vec<str> = ["--bogus"];
+    let .Err(unknown_flag) = parse_cli_args(unknown_flag_args.view_of(), today) else { assert false; return };
+    assert unknown_flag == PulseError.InvalidArg { message: "unknown option: --bogus" }
+
+    let unknown_command_args: Vec<str> = ["frobnicate"];
+    let .Err(unknown_command) = parse_cli_args(unknown_command_args.view_of(), today) else { assert false; return };
+    assert unknown_command == PulseError.InvalidArg { message: "unknown command: frobnicate" }
+
+    let missing_value_args: Vec<str> = ["--since"];
+    let .Err(missing_value) = parse_cli_args(missing_value_args.view_of(), today) else { assert false; return };
+    assert missing_value == PulseError.InvalidArg { message: "missing value for --since" }
+
+    let two_commands_args: Vec<str> = ["daily", "models"];
+    let .Err(two_commands) = parse_cli_args(two_commands_args.view_of(), today) else { assert false; return };
+    assert two_commands == PulseError.InvalidArg { message: "unexpected argument: models" }
+}
+
+test "format helpers render tokens, dollars, percent, bars, tables, and json" {
+    assert format_tokens_human(0u64) == "0"
+    assert format_tokens_human(842u64) == "842"
+    assert format_tokens_human(1_450u64) == "1.5K"
+    assert format_tokens_human(420_000u64) == "420K"
+    assert format_tokens_human(1_400_000u64) == "1.4M"
+    assert format_tokens_human(12_000_000u64) == "12M"
+    assert format_tokens_human(2_500_000_000u64) == "2.5B"
+
+    assert format_usd(0.0) == "$$0.00"
+    assert format_usd(-2.5) == "$$0.00"
+    assert format_usd(0.0042) == "$$0.0042"
+    assert format_usd(12.34) == "$$12.34"
+
+    assert format_pct(84.2) == "84.2%"
+    assert format_pct(0.0) == "0.0%"
+
+    assert format_bar(5.0, 10.0, 4u64) == "██░░"
+    assert format_bar(10.0, 10.0, 4u64) == "████"
+    assert format_bar(0.0, 0.0, 3u64) == "░░░"
+
+    let events: Vec<UsageEvent> = [
+        cli_event(.Claude, "2026-12-24", "claude-sonnet-4-5", "/work/alpha", "d1", cli_tok(100, 50, 100, 0), 1.25),
+        cli_event(.Codex, "2026-12-23", "gpt-5-codex", "/work/beta", "d2", cli_tok(200, 100, 0, 0), 0.5),
+    ];
+    let summary = summarize(events.view_of(), UsageFilter.empty(), .Daily);
+    assert summary.rows.len() == 2u64
+    let table = format_summary_table(summary);
+    assert table.contains("Date")
+    assert table.contains("Reqs")
+    assert table.contains("Input")
+    assert table.contains("Output")
+    assert table.contains("Cache Read")
+    assert table.contains("Cache Write")
+    assert table.contains("Total")
+    assert table.contains("Cache%")
+    assert table.contains("Cost")
+    assert table.contains("Bar")
+    assert table.contains("2026-12-24")
+    assert table.contains("2026-12-23")
+    assert table.contains("TOTAL")
+    assert table.contains("$$1.75")
+    assert table.contains("$$1.25")
+    assert table.contains("50.0%")
+    assert table.ends_with("\n")
+
+    let none: Vec<UsageEvent> = [];
+    let empty = summarize(none.view_of(), UsageFilter.empty(), .Daily);
+    assert format_summary_table(empty) == "No usage events match the active filter.\n"
+
+    let json = format_summary_json(summary);
+    assert json.ends_with("\n")
+    let decoded = std.json.decode<UsageSummary>(json)?;
+    assert decoded == summary
+}
+
+test "dashboard renders overview, switches tabs, moves selection, and handles keys" {
+    provide { std.sys.Host } {
+        let store = UsageStore.new("/nonexistent-pulse-home");
+        store.events.push(cli_event(.Claude, "2026-12-24", "claude-sonnet-4-5", "/work/alpha", "d1", cli_tok(100, 50, 100, 0), 1.25));
+        store.events.push(cli_event(.Codex, "2026-12-23", "gpt-5-codex", "/work/beta", "d2", cli_tok(200, 100, 0, 0), 0.5));
+        let state = DashboardState.from_store(move store, UsageFilter.empty());
+        assert state.active_tab == .Overview
+        assert state.daily.total_events == 2u64
+        assert state.models.rows.len() == 2u64
+
+        let app = tui.TestApp.new<TuiMsg>(100u16, 30u16);
+        let _ = app.draw { mut v => draw_dashboard(state, mut v) };
+        assert app.contains("pulse v0.1.0")
+        assert app.contains("Total Cost")
+        assert app.contains("Total Tokens")
+        assert app.contains("Cache Hit Rate")
+        assert app.contains("Requests")
+        assert app.contains("$$1.75")
+        assert app.contains("550")
+        assert app.contains("25.0%")
+        assert app.contains("Top Models")
+        assert app.contains("Recent Days")
+        assert app.contains("claude-sonnet-4-5")
+        assert app.contains("2026-12-24")
+
+        assert handle_dashboard_key(cli_key('z', 0u8)) is .None
+        let .Some(tab_msg) = handle_dashboard_key(cli_key('3', 0u8)) else { assert false; return };
+        assert tab_msg == TuiMsg.SelectTab(.Models)
+        assert update_dashboard(mut state, move tab_msg) == tui.Action.Redraw
+        assert state.active_tab == .Models
+        let models_app = tui.TestApp.new<TuiMsg>(100u16, 30u16);
+        let _ = models_app.draw { mut v => draw_dashboard(state, mut v) };
+        assert models_app.contains("Model")
+        assert models_app.contains("claude-sonnet-4-5")
+        assert models_app.contains("gpt-5-codex")
+        assert models_app.contains("$$1.25")
+
+        let .Some(proj_msg) = handle_dashboard_key(cli_key('4', 0u8)) else { assert false; return };
+        assert update_dashboard(mut state, move proj_msg) == tui.Action.Redraw
+        assert state.active_tab == .Projects
+        let proj_app = tui.TestApp.new<TuiMsg>(100u16, 30u16);
+        let _ = proj_app.draw { mut v => draw_dashboard(state, mut v) };
+        assert proj_app.contains("/work/alpha")
+        assert proj_app.contains("/work/beta")
+
+        let .Some(harness_msg) = handle_dashboard_key(cli_key('5', 0u8)) else { assert false; return };
+        assert update_dashboard(mut state, move harness_msg) == tui.Action.Redraw
+        assert state.active_tab == .Harnesses
+        let harness_app = tui.TestApp.new<TuiMsg>(100u16, 30u16);
+        let _ = harness_app.draw { mut v => draw_dashboard(state, mut v) };
+        assert harness_app.contains("claude")
+        assert harness_app.contains("codex")
+
+        let .Some(next_msg) = handle_dashboard_key(cli_key(terminal.KEY_TAB, 0u8)) else { assert false; return };
+        assert next_msg == TuiMsg.NextTab
+        assert update_dashboard(mut state, move next_msg) == tui.Action.Redraw
+        assert state.active_tab == .Overview
+        let .Some(prev_msg) = handle_dashboard_key(cli_key(terminal.KEY_TAB, terminal.MOD_SHIFT)) else { assert false; return };
+        assert prev_msg == TuiMsg.PrevTab
+        assert update_dashboard(mut state, move prev_msg) == tui.Action.Redraw
+        assert state.active_tab == .Harnesses
+        let .Some(right_msg) = handle_dashboard_key(cli_key(terminal.KEY_RIGHT, 0u8)) else { assert false; return };
+        assert right_msg == TuiMsg.NextTab
+
+        assert update_dashboard(mut state, TuiMsg.SelectTab(.Daily)) == tui.Action.Redraw
+        assert state.selected_row == 0u64
+        let .Some(down_msg) = handle_dashboard_key(cli_key('j', 0u8)) else { assert false; return };
+        assert down_msg == TuiMsg.MoveRow(1i64)
+        assert update_dashboard(mut state, move down_msg) == tui.Action.Redraw
+        assert state.selected_row == 1u64
+        let .Some(down_again) = handle_dashboard_key(cli_key(terminal.KEY_DOWN, 0u8)) else { assert false; return };
+        assert update_dashboard(mut state, move down_again) == tui.Action.Redraw
+        assert state.selected_row == 1u64
+        let .Some(up_msg) = handle_dashboard_key(cli_key('k', 0u8)) else { assert false; return };
+        assert update_dashboard(mut state, move up_msg) == tui.Action.Redraw
+        assert state.selected_row == 0u64
+
+        let .Some(refresh_msg) = handle_dashboard_key(cli_key('r', 0u8)) else { assert false; return };
+        assert refresh_msg == TuiMsg.Refresh
+        let .Some(quit_msg) = handle_dashboard_key(cli_key('q', 0u8)) else { assert false; return };
+        assert quit_msg == TuiMsg.Quit
+        assert update_dashboard(mut state, move quit_msg) == tui.Action.Quit
+    }
+}
+
+test "files changed and refresh messages update dashboard totals without writing files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pulse-cli")?;
+        defer std.r#test.TempDir.close_quiet(move dir);
+        let home = std.r#test.TempDir.path(dir);
+        let claude_dir = std.path.join(home, ".claude/projects/demo");
+        std.sys.Fs.make_dir_all(claude_dir)?;
+        let path = std.path.join(claude_dir, "session.jsonl");
+        let line1 = r#"{"message":{"model":"claude-sonnet-4-5","id":"m1","usage":{"input_tokens":100,"output_tokens":50}},"timestamp":"2026-12-24T03:04:05Z","cwd":"/work/demo","requestId":"r1"}"#;
+        std.sys.write_text(path, "${line1}\n")?;
+        let store = UsageStore.new(home);
+        provide { std.tasks.Tasks.Deterministic } {
+            let loaded = store.scan_initial(.None);
+            assert loaded == 1u64
+        }
+        let state = DashboardState.from_store(move store, UsageFilter.empty());
+        assert state.daily.total_events == 1u64
+        let cost_before = state.daily.total_cost_usd;
+        let files_before = cli_list_files(home);
+        assert files_before.len() == 1u64
+
+        let line2 = r#"{"message":{"model":"claude-opus-4-6","id":"m2","usage":{"input_tokens":200,"output_tokens":100}},"timestamp":"2026-12-24T04:04:05Z","cwd":"/work/demo","requestId":"r2"}"#;
+        cli_append_text(path, "${line2}\n")?;
+        let changed: Vec<str> = [path.clone()];
+        let act = update_dashboard(mut state, TuiMsg.FilesChanged(changed));
+        assert act == tui.Action.Redraw
+        assert state.refresh_count == 1u64
+        assert state.daily.total_events == 2u64
+        assert state.models.total_events == 2u64
+        assert state.projects.total_events == 2u64
+        assert state.harnesses.total_events == 2u64
+        assert state.daily.total_cost_usd > cost_before
+        let files_after = cli_list_files(home);
+        assert cli_same_files(files_before.view_of(), files_after.view_of())
+
+        let line3 = r#"{"message":{"model":"claude-haiku-4-5","id":"m3","usage":{"input_tokens":10,"output_tokens":5}},"timestamp":"2026-12-24T05:04:05Z","cwd":"/work/demo","requestId":"r3"}"#;
+        cli_append_text(path, "${line3}\n")?;
+        let refresh_act = update_dashboard(mut state, TuiMsg.Refresh);
+        assert refresh_act == tui.Action.Redraw
+        assert state.refresh_count == 2u64
+        assert state.daily.total_events == 3u64
+        let files_after_refresh = cli_list_files(home);
+        assert cli_same_files(files_before.view_of(), files_after_refresh.view_of())
+    }
+}
