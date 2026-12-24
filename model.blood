@@ -1,0 +1,231 @@
+namespace pulse
+
+@derive(std.Json, Eq, Ord, Hash, Show, Copy)
+pub enum HarnessKind {
+    Claude,
+    Codex,
+    OpenCode,
+    Pi,
+    Dsh,
+}
+
+pub fn HarnessKind.label(h: HarnessKind) -> str {
+    match h {
+        .Claude => "claude",
+        .Codex => "codex",
+        .OpenCode => "opencode",
+        .Pi => "pi",
+        .Dsh => "dsh",
+    }
+}
+
+pub fn HarnessKind.display_name(h: HarnessKind) -> str {
+    match h {
+        .Claude => "Claude Code",
+        .Codex => "Codex",
+        .OpenCode => "OpenCode",
+        .Pi => "Pi",
+        .Dsh => "DSH",
+    }
+}
+
+pub fn parse_harness_kind(s: str) -> Option<HarnessKind> {
+    let key = std.text.ascii_lower_str(std.text.trim(s));
+    if key == "claude" || key == "claude-code" || key == "claudecode" {
+        .Some(.Claude)
+    } else if key == "codex" {
+        .Some(.Codex)
+    } else if key == "opencode" || key == "open-code" {
+        .Some(.OpenCode)
+    } else if key == "pi" {
+        .Some(.Pi)
+    } else if key == "dsh" {
+        .Some(.Dsh)
+    } else {
+        .None
+    }
+}
+
+pub fn all_harnesses() -> Vec<HarnessKind> {
+    [.Claude, .Codex, .OpenCode, .Pi, .Dsh]
+}
+
+@derive(std.Json, Eq, Ord, Hash, Show, Copy)
+pub enum GroupBy {
+    Daily,
+    Monthly,
+    Model,
+    Project,
+    Harness,
+}
+
+pub fn GroupBy.label(g: GroupBy) -> str {
+    match g {
+        .Daily => "daily",
+        .Monthly => "monthly",
+        .Model => "models",
+        .Project => "projects",
+        .Harness => "harnesses",
+    }
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct TokenCounts {
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub cache_read_tokens: u64 = 0,
+    pub cache_write_tokens: u64 = 0,
+    pub reasoning_tokens: u64 = 0,
+}
+
+pub fn TokenCounts.zero() -> TokenCounts {
+    TokenCounts {}
+}
+
+pub fn TokenCounts.total(t: TokenCounts) -> u64 {
+    t.input_tokens + t.output_tokens + t.cache_read_tokens + t.cache_write_tokens
+}
+
+pub fn TokenCounts.add(a: TokenCounts, b: TokenCounts) -> TokenCounts {
+    TokenCounts {
+        input_tokens: a.input_tokens + b.input_tokens,
+        output_tokens: a.output_tokens + b.output_tokens,
+        cache_read_tokens: a.cache_read_tokens + b.cache_read_tokens,
+        cache_write_tokens: a.cache_write_tokens + b.cache_write_tokens,
+        reasoning_tokens: a.reasoning_tokens + b.reasoning_tokens,
+    }
+}
+
+pub fn TokenCounts.cache_hit_pct(t: TokenCounts) -> f64 {
+    let prompt_total = t.input_tokens + t.cache_read_tokens + t.cache_write_tokens;
+    if prompt_total == 0 {
+        0.0
+    } else {
+        (t.cache_read_tokens.to_f64() * 100.0) / prompt_total.to_f64()
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UsageEvent {
+    pub harness: HarnessKind,
+    pub timestamp_ms: i64,
+    pub date: str,
+    pub model: str,
+    pub project: str,
+    pub dedup_id: str,
+    pub tokens: TokenCounts,
+    pub recorded_cost_usd: Option<f64>,
+    pub cost_usd: f64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UsageFilter {
+    pub harness: Option<HarnessKind> = .None,
+    pub since: Option<str> = .None,
+    pub until: Option<str> = .None,
+    pub project_substr: Option<str> = .None,
+    pub model_substr: Option<str> = .None,
+}
+
+pub fn UsageFilter.empty() -> UsageFilter {
+    UsageFilter {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BucketRow {
+    pub key: str,
+    pub event_count: u64,
+    pub tokens: TokenCounts,
+    pub total_tokens: u64,
+    pub cache_hit_pct: f64,
+    pub cost_usd: f64,
+    pub models: Vec<str>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UsageSummary {
+    pub group_by: GroupBy,
+    pub rows: Vec<BucketRow>,
+    pub total_events: u64,
+    pub total_tokens_detail: TokenCounts,
+    pub total_tokens: u64,
+    pub total_cache_hit_pct: f64,
+    pub total_cost_usd: f64,
+}
+
+@derive(std.Json, Eq, Show)
+pub enum PulseError {
+    InvalidArg { message: str },
+    InvalidDate { value: str },
+    Io { path: str, message: str },
+    Parse { source: str, message: str },
+    Db { path: str, message: str },
+}
+
+pub fn PulseError.message(e: PulseError) -> str {
+    match e {
+        .InvalidArg { message } => "invalid argument: $message",
+        .InvalidDate { value } => "invalid date: $value",
+        .Io { path, message } => "I/O error at $path: $message",
+        .Parse { source, message } => "parse error in $source: $message",
+        .Db { path, message } => "database error at $path: $message",
+    }
+}
+
+pub fn date_from_timestamp_ms(ts_ms: i64) -> str {
+    if ts_ms <= 0 || ts_ms > 9_000_000_000_000 {
+        ""
+    } else {
+        let ts = std.time.Timestamp { ns: ts_ms * 1_000_000 };
+        let dt = std.time.utc(ts);
+        std.time.format_date(dt.date)
+    }
+}
+
+pub fn month_from_date(date: str) -> str {
+    if date.len() >= 7 {
+        date[0..7].clone()
+    } else {
+        "unknown"
+    }
+}
+
+pub fn parse_timestamp_ms(raw: str) -> Option<i64> {
+    let s = std.text.trim(raw);
+    if s.len() == 0 {
+        return .None
+    }
+    let rfc: Option<i64> = try {
+        .Some(std.time.parse_rfc3339(s)?.ns / 1_000_000)
+    } catch {
+        std.Malformed { .. } => .None
+    };
+    if rfc is .Some(ms) {
+        return .Some(ms)
+    }
+    let numeric: Option<i64> = try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None
+    };
+    if numeric is .Some(n) {
+        if n > 0 && n < 100_000_000_000 {
+            return .Some(n * 1000)
+        }
+        return .Some(n)
+    }
+    .None
+}
+
+pub fn validate_iso_date(s: str) -> bool {
+    if s.len() != 10 {
+        return false
+    }
+    try {
+        std.time.parse_date(s)?;
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+}

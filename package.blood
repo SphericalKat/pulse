@@ -2,6 +2,7 @@ Package {
     name: "pulse"
     version: "0.1.0"
     entry: "pulse.main"
+    ffi: Ffi {}
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }

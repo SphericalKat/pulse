@@ -1,0 +1,227 @@
+namespace pulse
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct ModelPricing {
+    pub input_per_m: f64,
+    pub output_per_m: f64,
+    pub cache_read_per_m: f64,
+    pub cache_write_per_m: f64,
+}
+
+pub fn normalize_model_name(raw: str) -> str {
+    let trimmed = std.text.trim(raw);
+    if trimmed.len() == 0 {
+        return "unknown"
+    }
+    let s = std.text.ascii_lower_str(trimmed);
+
+    // Strip the provider or router prefix through the last '/'.
+    let slash: Option<u64> = try {
+        .Some(std.text.rfind(s, "/")?)
+    } catch {
+        std.NotFound { .. } => .None
+    };
+    if slash is .Some(at) {
+        s = s[at + 1..s.len()].clone();
+    }
+
+    // Strip a variant suffix starting at '#' or ':'.
+    let hash_at = std.text.find(s, "#") ?? s.len();
+    let colon_at = std.text.find(s, ":") ?? s.len();
+    let cut = if hash_at < colon_at { hash_at } else { colon_at };
+    if cut < s.len() {
+        s = s[0..cut].clone();
+    }
+
+    if s.ends_with("-latest") {
+        s = s[0..s.len() - 7].clone();
+    }
+
+    // Strip trailing date suffixes: -YYYY-MM-DD, @YYYY-MM-DD, -YYYYMMDD, @YYYYMMDD.
+    let n = s.len();
+    if n > 11 && has_long_date_suffix(s, n) {
+        s = s[0..n - 11].clone();
+    }
+    n = s.len();
+    if n > 9 && has_compact_date_suffix(s, n) {
+        s = s[0..n - 9].clone();
+    }
+
+    if s.starts_with("claude-") && s.contains(".") {
+        s = std.text.replace(s, ".", "-");
+    }
+    s
+}
+
+pub fn lookup_pricing(raw_model: str) -> Option<ModelPricing> {
+    let name = normalize_model_name(raw_model);
+
+    // Anthropic Claude
+    if name.starts_with("claude-opus-4-5") || name.starts_with("claude-opus-4-6") || name.starts_with("claude-opus-5") {
+        return .Some(mp(5.0, 25.0, 0.5, 6.25))
+    }
+    if name.starts_with("claude-opus-4") || name.starts_with("claude-3-opus") || name.starts_with("claude-opus-3") {
+        return .Some(mp(15.0, 75.0, 1.5, 18.75))
+    }
+    if name.starts_with("claude-sonnet-4") || name.starts_with("claude-sonnet-5") || name.starts_with("claude-3-7-sonnet") || name.starts_with("claude-3-5-sonnet") {
+        return .Some(mp(3.0, 15.0, 0.3, 3.75))
+    }
+    if name.starts_with("claude-haiku-4-5") || name.starts_with("claude-haiku-5") {
+        return .Some(mp(1.0, 5.0, 0.1, 1.25))
+    }
+    if name.starts_with("claude-3-5-haiku") {
+        return .Some(mp(0.8, 4.0, 0.08, 1.0))
+    }
+    if name.starts_with("claude-3-haiku") {
+        return .Some(mp(0.25, 1.25, 0.03, 0.3))
+    }
+
+    // OpenAI GPT, Codex, and o-series
+    if name.starts_with("gpt-5-mini") {
+        return .Some(mp(0.25, 2.0, 0.025, 0.25))
+    }
+    if name.starts_with("gpt-5-nano") {
+        return .Some(mp(0.05, 0.4, 0.005, 0.05))
+    }
+    if name.starts_with("gpt-5-pro") {
+        return .Some(mp(15.0, 120.0, 15.0, 15.0))
+    }
+    if name.starts_with("gpt-6") || gpt_minor_two_or_higher(name) {
+        return .Some(mp(1.75, 14.0, 0.175, 1.75))
+    }
+    if name.starts_with("gpt-5") {
+        return .Some(mp(1.25, 10.0, 0.125, 1.25))
+    }
+    if name.starts_with("codex-mini") {
+        return .Some(mp(1.5, 6.0, 0.375, 1.5))
+    }
+    if name.starts_with("gpt-4.1-mini") {
+        return .Some(mp(0.4, 1.6, 0.1, 0.4))
+    }
+    if name.starts_with("gpt-4.1-nano") {
+        return .Some(mp(0.1, 0.4, 0.025, 0.1))
+    }
+    if name.starts_with("gpt-4.1") {
+        return .Some(mp(2.0, 8.0, 0.5, 2.0))
+    }
+    if name.starts_with("gpt-4o-mini") {
+        return .Some(mp(0.15, 0.6, 0.075, 0.15))
+    }
+    if name.starts_with("gpt-4o") {
+        return .Some(mp(2.5, 10.0, 1.25, 2.5))
+    }
+    if name.starts_with("o3-mini") || name.starts_with("o4-mini") {
+        return .Some(mp(1.1, 4.4, 0.275, 1.1))
+    }
+    if name.starts_with("o3") {
+        return .Some(mp(2.0, 8.0, 0.5, 2.0))
+    }
+    if name.starts_with("o1") {
+        return .Some(mp(15.0, 60.0, 7.5, 15.0))
+    }
+
+    // Google Gemini
+    if name.starts_with("gemini-3") || name.starts_with("gemini-4") {
+        return .Some(mp(1.25, 10.0, 0.31, 1.25))
+    }
+    if name.starts_with("gemini-2.5-flash-lite") {
+        return .Some(mp(0.1, 0.4, 0.025, 0.1))
+    }
+    if name.starts_with("gemini-2.5-flash") || name.starts_with("gemini-2.0-flash") {
+        return .Some(mp(0.3, 2.5, 0.075, 0.3))
+    }
+    if name.starts_with("gemini-2.5-pro") {
+        return .Some(mp(1.25, 10.0, 0.31, 1.25))
+    }
+
+    // DeepSeek
+    if name.starts_with("deepseek-reasoner") || name.starts_with("deepseek-r1") {
+        return .Some(mp(0.55, 2.19, 0.14, 0.55))
+    }
+    if name.starts_with("deepseek-chat") || name.starts_with("deepseek-v3") || name.starts_with("deepseek-v4") || name.starts_with("deepseek-coder") {
+        return .Some(mp(0.27, 1.1, 0.07, 0.27))
+    }
+
+    .None
+}
+
+pub fn compute_cost_usd(raw_model: str, tokens: TokenCounts, recorded_cost_usd: Option<f64>) -> f64 {
+    if recorded_cost_usd is .Some(c) {
+        if c >= 0.0 {
+            return c
+        }
+    }
+    match lookup_pricing(raw_model) {
+        .Some(p) => {
+            let input_cost = tokens.input_tokens.to_f64() * p.input_per_m;
+            let output_cost = tokens.output_tokens.to_f64() * p.output_per_m;
+            let cache_read_cost = tokens.cache_read_tokens.to_f64() * p.cache_read_per_m;
+            let cache_write_cost = tokens.cache_write_tokens.to_f64() * p.cache_write_per_m;
+            (input_cost + output_cost + cache_read_cost + cache_write_cost) / 1_000_000.0
+        }
+        .None => 0.0,
+    }
+}
+
+pub fn build_usage_event(
+    harness: HarnessKind,
+    timestamp_ms: i64,
+    move model: str,
+    move project: str,
+    move dedup_id: str,
+    tokens: TokenCounts,
+    recorded_cost_usd: Option<f64>,
+) -> UsageEvent {
+    let resolved_model = if model.len() > 0 { model } else { "unknown" };
+    let resolved_project = if project.len() > 0 { project } else { "unknown" };
+    let date = date_from_timestamp_ms(timestamp_ms);
+    let cost_usd = compute_cost_usd(resolved_model, tokens, recorded_cost_usd);
+    UsageEvent {
+        harness,
+        timestamp_ms,
+        date,
+        model: resolved_model,
+        project: resolved_project,
+        dedup_id,
+        tokens,
+        recorded_cost_usd,
+        cost_usd,
+    }
+}
+
+priv fn mp(input_per_m: f64, output_per_m: f64, cache_read_per_m: f64, cache_write_per_m: f64) -> ModelPricing {
+    ModelPricing { input_per_m, output_per_m, cache_read_per_m, cache_write_per_m }
+}
+
+priv fn has_digit_run(s: str, from: u64, to: u64) -> bool {
+    for i in from..to {
+        let b = s.byte(i);
+        if b < 48 || b > 57 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_long_date_suffix(s: str, n: u64) -> bool {
+    let sep = s.byte(n - 11);
+    (sep == 45 || sep == 64)
+        && has_digit_run(s, n - 10, n - 6)
+        && s.byte(n - 6) == 45
+        && has_digit_run(s, n - 5, n - 3)
+        && s.byte(n - 3) == 45
+        && has_digit_run(s, n - 2, n)
+}
+
+priv fn has_compact_date_suffix(s: str, n: u64) -> bool {
+    let sep = s.byte(n - 9);
+    (sep == 45 || sep == 64) && has_digit_run(s, n - 8, n)
+}
+
+priv fn gpt_minor_two_or_higher(s: str) -> bool {
+    if !s.starts_with("gpt-5.") || s.len() <= 6 {
+        return false
+    }
+    let b = s.byte(6);
+    b >= 50 && b <= 57
+}
