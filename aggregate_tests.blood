@@ -1,0 +1,565 @@
+namespace pulse
+
+priv fn agg_approx(a: f64, b: f64) -> bool {
+    let d = if a > b { a - b } else { b - a };
+    d <= 1e-9
+}
+
+priv fn agg_tok(input: u64, output: u64, cache_read: u64, cache_write: u64) -> TokenCounts {
+    TokenCounts {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        reasoning_tokens: 0,
+    }
+}
+
+priv fn agg_event(
+    harness: HarnessKind,
+    date: str,
+    model: str,
+    project: str,
+    dedup_id: str,
+    tokens: TokenCounts,
+    cost_usd: f64,
+) -> UsageEvent {
+    UsageEvent {
+        harness,
+        timestamp_ms: 0,
+        date: date.clone(),
+        model: model.clone(),
+        project: project.clone(),
+        dedup_id: dedup_id.clone(),
+        tokens,
+        recorded_cost_usd: .None,
+        cost_usd,
+    }
+}
+
+priv fn agg_find_event(events: [UsageEvent], harness: HarnessKind, dedup: str) -> Option<UsageEvent> {
+    for i in 0..events.len() {
+        if events[i].harness == harness && events[i].dedup_id == dedup {
+            return .Some(events[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn agg_count_event(events: [UsageEvent], harness: HarnessKind, dedup: str) -> u64 {
+    let n: u64 = 0;
+    for i in 0..events.len() {
+        if events[i].harness == harness && events[i].dedup_id == dedup {
+            n = n + 1
+        }
+    }
+    n
+}
+
+priv fn agg_find_row(rows: [BucketRow], key: str) -> Option<BucketRow> {
+    for i in 0..rows.len() {
+        if rows[i].key == key {
+            return .Some(rows[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn agg_append_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?;
+    defer std.sys.Fs.close_quiet(move fd);
+    let bytes: [u8] = text;
+    std.sys.Fs.write_all(fd, bytes)?;
+}
+
+priv fn agg_exec_db(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?;
+    defer bsqlite.Database.close(move db);
+    let _ = db.exec(sql)?;
+}
+
+priv fn agg_list_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let opts = walk.Options.new([root.clone()]);
+    opts.hidden = true;
+    opts.no_ignore = true;
+    opts.gitignore = walk.GitIgnorePolicy.Never;
+    opts.enter_git = false;
+    opts.sorted = true;
+    opts.max_depth = 0;
+    let w = walk.Walk.new(opts);
+    let out = Vec.new<str>();
+    while w.next() is .Some(entry) {
+        if entry.kind is .File {
+            out.push(entry.rel.clone());
+        }
+    }
+    out.sort_by({ (a, b) -> std.Ordering => std.text.cmp(a, b) });
+    out
+}
+
+priv fn agg_same_strs(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "deduplicate_events keeps latest snapshot per harness and dedup id" {
+    let events: Vec<UsageEvent> = [
+        agg_event(.Claude, "2026-01-01", "claude-sonnet-4-5", "/work/a", "req-1", agg_tok(10, 5, 0, 0), 0.1),
+        agg_event(.Claude, "2026-01-01", "claude-sonnet-4-5", "/work/a", "req-1", agg_tok(20, 10, 0, 0), 0.2),
+        agg_event(.Codex, "2026-01-01", "gpt-5-codex", "/work/a", "req-1", agg_tok(30, 15, 0, 0), 0.3),
+        agg_event(.Claude, "2026-01-01", "claude-sonnet-4-5", "/work/a", "", agg_tok(1, 1, 0, 0), 0.01),
+        agg_event(.Claude, "2026-01-01", "claude-opus-4-6", "/work/a", "", agg_tok(2, 2, 0, 0), 0.02),
+        agg_event(.Pi, "2026-01-01", "gpt-6", "/work/b", "resp-1", agg_tok(5, 1, 0, 0), 0.05),
+        agg_event(.Pi, "2026-01-01", "gpt-6", "/work/b", "resp-1", agg_tok(6, 2, 0, 0), 0.06),
+    ];
+    let out = deduplicate_events(events.view_of());
+    assert out.len() == 5
+
+    let .Some(claude_req) = agg_find_event(out.view_of(), .Claude, "req-1") else { assert false; return };
+    assert claude_req.tokens.input_tokens == 20
+    assert claude_req.cost_usd == 0.2
+
+    let .Some(codex_req) = agg_find_event(out.view_of(), .Codex, "req-1") else { assert false; return };
+    assert codex_req.tokens.input_tokens == 30
+    assert codex_req.cost_usd == 0.3
+
+    let .Some(pi_resp) = agg_find_event(out.view_of(), .Pi, "resp-1") else { assert false; return };
+    assert pi_resp.tokens.input_tokens == 6
+    assert pi_resp.cost_usd == 0.06
+
+    // Events without a dedup id stay in their original order.
+    assert out[2].dedup_id == ""
+    assert out[2].tokens.input_tokens == 1
+    assert out[3].dedup_id == ""
+    assert out[3].tokens.input_tokens == 2
+    assert out[4].harness == .Pi
+    assert out[4].dedup_id == "resp-1"
+}
+
+test "summarize rolls up groups, sorts rows, and applies every filter" {
+    let events: Vec<UsageEvent> = [
+        agg_event(.Claude, "2026-01-15", "anthropic/claude-sonnet-4-5-20250929", "/work/alpha", "c1", agg_tok(10, 5, 0, 0), 0.10),
+        agg_event(.Claude, "2026-01-15", "anthropic/claude-sonnet-4-5-20250929", "/work/alpha", "c1", agg_tok(100, 50, 300, 0), 1.0),
+        agg_event(.Claude, "2026-01-15", "claude-opus-4-6", "/work/alpha", "c2", agg_tok(100, 50, 0, 100), 2.0),
+        agg_event(.Codex, "2026-02-03", "openai/gpt-5-codex", "/work/beta", "x1", agg_tok(50, 25, 150, 0), 0.5),
+        agg_event(.Pi, "2026-01-15", "gpt-5-codex", "/work/beta", "p1", agg_tok(10, 5, 0, 0), 0.25),
+        agg_event(.OpenCode, "2026-02-20", "Claude-Sonnet-4.5", "/work/alpha", "o1", agg_tok(100, 50, 300, 0), 3.0),
+        agg_event(.Pi, "2026-02-20", "claude-sonnet-4-5", "/work/beta", "p2", agg_tok(20, 10, 0, 0), 0.75),
+    ];
+
+    let daily = summarize(events.view_of(), UsageFilter.empty(), .Daily);
+    assert daily.group_by == .Daily
+    assert daily.total_events == 6
+    assert daily.total_tokens_detail == TokenCounts {
+        input_tokens: 380,
+        output_tokens: 190,
+        cache_read_tokens: 750,
+        cache_write_tokens: 100,
+        reasoning_tokens: 0,
+    }
+    assert daily.total_tokens == 1420
+    assert agg_approx(daily.total_cache_hit_pct, (750.0 * 100.0) / 1230.0)
+    assert agg_approx(daily.total_cost_usd, 7.5)
+    assert daily.rows.len() == 3
+    assert daily.rows[0].key == "2026-02-20"
+    assert daily.rows[1].key == "2026-02-03"
+    assert daily.rows[2].key == "2026-01-15"
+
+    let .Some(day_late) = agg_find_row(daily.rows.view_of(), "2026-02-20") else { assert false; return };
+    assert day_late.event_count == 2
+    assert day_late.total_tokens == 480
+    assert agg_approx(day_late.cost_usd, 3.75)
+    assert agg_approx(day_late.cache_hit_pct, (300.0 * 100.0) / 420.0)
+    assert day_late.models.len() == 1
+    assert day_late.models[0] == "claude-sonnet-4-5"
+
+    let .Some(day_mid) = agg_find_row(daily.rows.view_of(), "2026-02-03") else { assert false; return };
+    assert day_mid.event_count == 1
+    assert day_mid.total_tokens == 225
+    assert agg_approx(day_mid.cost_usd, 0.5)
+    assert agg_approx(day_mid.cache_hit_pct, 75.0)
+    assert day_mid.models.len() == 1
+    assert day_mid.models[0] == "gpt-5-codex"
+
+    let .Some(day_early) = agg_find_row(daily.rows.view_of(), "2026-01-15") else { assert false; return };
+    assert day_early.event_count == 3
+    assert day_early.total_tokens == 715
+    assert agg_approx(day_early.cost_usd, 3.25)
+    assert agg_approx(day_early.cache_hit_pct, (300.0 * 100.0) / 610.0)
+    assert day_early.models.len() == 3
+    assert day_early.models[0] == "claude-opus-4-6"
+    assert day_early.models[1] == "claude-sonnet-4-5"
+    assert day_early.models[2] == "gpt-5-codex"
+
+    let monthly = summarize(events.view_of(), UsageFilter.empty(), .Monthly);
+    assert monthly.rows.len() == 2
+    assert monthly.rows[0].key == "2026-02"
+    assert monthly.rows[1].key == "2026-01"
+    let .Some(feb) = agg_find_row(monthly.rows.view_of(), "2026-02") else { assert false; return };
+    assert feb.event_count == 3
+    assert feb.total_tokens == 705
+    assert agg_approx(feb.cost_usd, 4.25)
+    assert agg_approx(feb.cache_hit_pct, (450.0 * 100.0) / 620.0)
+    assert feb.models.len() == 2
+    assert feb.models[0] == "claude-sonnet-4-5"
+    assert feb.models[1] == "gpt-5-codex"
+    let .Some(jan) = agg_find_row(monthly.rows.view_of(), "2026-01") else { assert false; return };
+    assert jan.event_count == 3
+    assert jan.total_tokens == 715
+    assert agg_approx(jan.cost_usd, 3.25)
+
+    let models = summarize(events.view_of(), UsageFilter.empty(), .Model);
+    assert models.rows.len() == 3
+    assert models.rows[0].key == "claude-sonnet-4-5"
+    assert models.rows[1].key == "claude-opus-4-6"
+    assert models.rows[2].key == "gpt-5-codex"
+    let .Some(sonnet) = agg_find_row(models.rows.view_of(), "claude-sonnet-4-5") else { assert false; return };
+    assert sonnet.event_count == 3
+    assert sonnet.total_tokens == 930
+    assert agg_approx(sonnet.cost_usd, 4.75)
+    assert agg_approx(sonnet.cache_hit_pct, (600.0 * 100.0) / 820.0)
+    assert sonnet.models.len() == 1
+    assert sonnet.models[0] == "claude-sonnet-4-5"
+    let .Some(opus) = agg_find_row(models.rows.view_of(), "claude-opus-4-6") else { assert false; return };
+    assert opus.event_count == 1
+    assert opus.total_tokens == 250
+    assert agg_approx(opus.cost_usd, 2.0)
+    assert agg_approx(opus.cache_hit_pct, 0.0)
+    let .Some(gpt_codex) = agg_find_row(models.rows.view_of(), "gpt-5-codex") else { assert false; return };
+    assert gpt_codex.event_count == 2
+    assert gpt_codex.total_tokens == 240
+    assert agg_approx(gpt_codex.cost_usd, 0.75)
+    assert agg_approx(gpt_codex.cache_hit_pct, (150.0 * 100.0) / 210.0)
+    assert gpt_codex.models.len() == 1
+    assert gpt_codex.models[0] == "gpt-5-codex"
+
+    let projects = summarize(events.view_of(), UsageFilter.empty(), .Project);
+    assert projects.rows.len() == 2
+    assert projects.rows[0].key == "/work/alpha"
+    assert projects.rows[1].key == "/work/beta"
+    let .Some(alpha) = agg_find_row(projects.rows.view_of(), "/work/alpha") else { assert false; return };
+    assert alpha.event_count == 3
+    assert alpha.total_tokens == 1150
+    assert agg_approx(alpha.cost_usd, 6.0)
+    assert agg_approx(alpha.cache_hit_pct, 60.0)
+    assert alpha.models.len() == 2
+    assert alpha.models[0] == "claude-opus-4-6"
+    assert alpha.models[1] == "claude-sonnet-4-5"
+    let .Some(beta) = agg_find_row(projects.rows.view_of(), "/work/beta") else { assert false; return };
+    assert beta.event_count == 3
+    assert beta.total_tokens == 270
+    assert agg_approx(beta.cost_usd, 1.5)
+    assert agg_approx(beta.cache_hit_pct, (150.0 * 100.0) / 230.0)
+    assert beta.models.len() == 2
+    assert beta.models[0] == "claude-sonnet-4-5"
+    assert beta.models[1] == "gpt-5-codex"
+
+    let harnesses = summarize(events.view_of(), UsageFilter.empty(), .Harness);
+    assert harnesses.rows.len() == 4
+    assert harnesses.rows[0].key == "claude"
+    assert harnesses.rows[1].key == "opencode"
+    assert harnesses.rows[2].key == "pi"
+    assert harnesses.rows[3].key == "codex"
+    let .Some(claude) = agg_find_row(harnesses.rows.view_of(), "claude") else { assert false; return };
+    assert claude.event_count == 2
+    assert claude.total_tokens == 700
+    assert agg_approx(claude.cost_usd, 3.0)
+    assert agg_approx(claude.cache_hit_pct, 50.0)
+    let .Some(opencode) = agg_find_row(harnesses.rows.view_of(), "opencode") else { assert false; return };
+    assert opencode.event_count == 1
+    assert opencode.total_tokens == 450
+    assert agg_approx(opencode.cost_usd, 3.0)
+    assert agg_approx(opencode.cache_hit_pct, 75.0)
+    let .Some(pi) = agg_find_row(harnesses.rows.view_of(), "pi") else { assert false; return };
+    assert pi.event_count == 2
+    assert pi.total_tokens == 45
+    assert agg_approx(pi.cost_usd, 1.0)
+    assert agg_approx(pi.cache_hit_pct, 0.0)
+    let .Some(codex) = agg_find_row(harnesses.rows.view_of(), "codex") else { assert false; return };
+    assert codex.event_count == 1
+    assert codex.total_tokens == 225
+    assert agg_approx(codex.cost_usd, 0.5)
+    assert agg_approx(codex.cache_hit_pct, 75.0)
+
+    // Since / until date filters.
+    let since_summary = summarize(events.view_of(), UsageFilter { since: .Some("2026-02-01") }, .Daily);
+    assert since_summary.total_events == 3
+    assert since_summary.total_tokens == 705
+    assert agg_approx(since_summary.total_cost_usd, 4.25)
+    assert since_summary.rows.len() == 2
+    assert since_summary.rows[0].key == "2026-02-20"
+    assert since_summary.rows[1].key == "2026-02-03"
+
+    let until_summary = summarize(events.view_of(), UsageFilter { until: .Some("2026-01-31") }, .Daily);
+    assert until_summary.total_events == 3
+    assert until_summary.total_tokens == 715
+    assert agg_approx(until_summary.total_cost_usd, 3.25)
+    assert until_summary.rows.len() == 1
+    assert until_summary.rows[0].key == "2026-01-15"
+
+    let window_summary = summarize(
+        events.view_of(),
+        UsageFilter { since: .Some("2026-02-01"), until: .Some("2026-02-10") },
+        .Daily,
+    );
+    assert window_summary.total_events == 1
+    assert window_summary.total_tokens == 225
+    assert agg_approx(window_summary.total_cost_usd, 0.5)
+    assert window_summary.rows.len() == 1
+    assert window_summary.rows[0].key == "2026-02-03"
+
+    // Harness filter.
+    let codex_summary = summarize(events.view_of(), UsageFilter { harness: .Some(.Codex) }, .Daily);
+    assert codex_summary.total_events == 1
+    assert codex_summary.total_tokens == 225
+    assert agg_approx(codex_summary.total_cost_usd, 0.5)
+    assert codex_summary.rows.len() == 1
+    assert codex_summary.rows[0].key == "2026-02-03"
+
+    // Case-insensitive project substring filter.
+    let alpha_summary = summarize(events.view_of(), UsageFilter { project_substr: .Some("ALPHA") }, .Daily);
+    assert alpha_summary.total_events == 3
+    assert alpha_summary.total_tokens == 1150
+    assert agg_approx(alpha_summary.total_cost_usd, 6.0)
+    assert alpha_summary.rows.len() == 2
+    assert alpha_summary.rows[0].key == "2026-02-20"
+    assert alpha_summary.rows[1].key == "2026-01-15"
+
+    // Model substring matches the raw model or its normalized form (dot alias).
+    let norm_summary = summarize(
+        events.view_of(),
+        UsageFilter { model_substr: .Some("claude-sonnet-4-5") },
+        .Daily,
+    );
+    assert norm_summary.total_events == 3
+    assert norm_summary.total_tokens == 930
+    assert agg_approx(norm_summary.total_cost_usd, 4.75)
+    assert norm_summary.rows.len() == 2
+
+    let sonnet_summary = summarize(events.view_of(), UsageFilter { model_substr: .Some("SONNET") }, .Daily);
+    assert sonnet_summary.total_events == 3
+    assert agg_approx(sonnet_summary.total_cost_usd, 4.75)
+
+    // Direct filter checks for missing dates and empty bounds.
+    let dated = agg_event(.Claude, "2026-01-15", "claude-sonnet-4-5", "/work/alpha", "k1", agg_tok(1, 1, 0, 0), 0.0);
+    let undated = agg_event(.Claude, "", "claude-sonnet-4-5", "/work/alpha", "k2", agg_tok(1, 1, 0, 0), 0.0);
+    assert matches_filter(dated, UsageFilter.empty())
+    assert !matches_filter(dated, UsageFilter { harness: .Some(.Codex) })
+    assert matches_filter(dated, UsageFilter { harness: .Some(.Claude) })
+    assert !matches_filter(undated, UsageFilter { since: .Some("2026-01-01") })
+    assert !matches_filter(undated, UsageFilter { until: .Some("2026-12-31") })
+    assert matches_filter(dated, UsageFilter { since: .Some("") })
+    assert matches_filter(dated, UsageFilter { project_substr: .Some("ALP") })
+    assert !matches_filter(dated, UsageFilter { project_substr: .Some("beta") })
+}
+
+test "usage store scans fixtures, advances offsets incrementally, and never writes to harness dirs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pulse-store")?;
+        defer std.r#test.TempDir.close_quiet(move dir);
+        let home = std.r#test.TempDir.path(dir);
+
+        let claude_dir = std.path.join(home, ".claude/projects/demo");
+        let probe_dir = std.path.join(home, ".claude/projects/ClaudeProbe");
+        let codex_dir = std.path.join(home, ".codex/sessions/2026/12/24");
+        let oc_dir = std.path.join(home, ".local/share/opencode");
+        std.sys.Fs.make_dir_all(claude_dir)?;
+        std.sys.Fs.make_dir_all(probe_dir)?;
+        std.sys.Fs.make_dir_all(codex_dir)?;
+        std.sys.Fs.make_dir_all(oc_dir)?;
+
+        let claude_line1 = r#"{"message":{"model":"claude-sonnet-4-5","id":"m1","usage":{"input_tokens":100,"output_tokens":50,"cache_read_input_tokens":300,"cache_creation_input_tokens":0}},"timestamp":"2026-01-02T03:04:05Z","cwd":"/work/demo","requestId":"r1"}"#;
+        let claude_line2 = r#"{"message":{"model":"claude-opus-4-6","id":"m2","usage":{"input_tokens":200,"output_tokens":100}},"timestamp":"2026-01-03T03:04:05Z","cwd":"/work/demo","requestId":"r2"}"#;
+        let s1_path = std.path.join(claude_dir, "s1.jsonl");
+        std.sys.write_text(s1_path, "${claude_line1}\n${claude_line2}\n")?;
+        let s1_len = claude_line1.len() + 1 + claude_line2.len() + 1;
+
+        let probe_line = r#"{"message":{"model":"claude-sonnet-4-5","id":"probe","usage":{"input_tokens":9,"output_tokens":9}},"timestamp":"2026-01-02T03:04:05Z","cwd":"/work/probe","requestId":"pr"}"#;
+        let probe_path = std.path.join(probe_dir, "p.jsonl");
+        std.sys.write_text(probe_path, "${probe_line}\n")?;
+
+        let codex_content = r#"{"timestamp":"2026-01-04T03:04:05Z","type":"session_meta","payload":{"session_id":"sess-z","cwd":"/work/codex","base_instructions":{"provenance":{"model":"gpt-5-codex"}}}}
+{"timestamp":"2026-01-04T03:04:06Z","type":"token_usage_record","payload":{"usage":{"input_tokens":1000,"cached_input_tokens":400,"cache_write_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":10,"total_tokens":1050},"thread_token_usage":{"total_tokens":1050}}}"#;
+        let raw: [u8] = codex_content;
+        let compressed = std.compress.zstd.compress(raw);
+        let zst_path = std.path.join(codex_dir, "r.jsonl.zst");
+        std.sys.Fs.write(zst_path, compressed)?;
+        let zst_len = std.sys.Fs.stat(zst_path)?.len;
+
+        let db_path = std.path.join(oc_dir, "opencode.db");
+        agg_exec_db(
+            db_path,
+            r#"CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, model TEXT, cost REAL, tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER, time_updated INTEGER, time_created INTEGER);
+INSERT INTO session_v2 VALUES ('ses_live', '/work/oc', 'claude-sonnet-4-5', 0.0, 100, 50, 0, 300, 0, 1767323045000, 1767323000000);"#,
+        )?;
+
+        let files_before = agg_list_files(home);
+        assert files_before.len() == 4
+
+        let roots = discover_harness_roots(home);
+        assert roots.len() == 3
+        assert roots[0].harness == .Claude
+        assert roots[0].path == std.path.join(home, ".claude/projects")
+        assert !roots[0].is_sqlite_db
+        assert roots[1].harness == .Codex
+        assert roots[1].path == std.path.join(home, ".codex/sessions")
+        assert roots[2].harness == .OpenCode
+        assert roots[2].path == db_path
+        assert roots[2].is_sqlite_db
+
+        let store = UsageStore.new(home);
+        provide { std.tasks.Tasks.Deterministic } {
+            let loaded = store.scan_initial(.None);
+            assert loaded == 4
+        }
+        assert store.events.len() == 4
+
+        let .Some(s1_cursor) = store.cursors.get_cloned_str(s1_path) else { assert false; return };
+        assert s1_cursor.harness == .Claude
+        assert s1_cursor.offset == s1_len
+        assert s1_cursor.size == s1_len
+        assert s1_cursor.stream_state == StreamState.new()
+
+        let .Some(z_cursor) = store.cursors.get_cloned_str(zst_path) else { assert false; return };
+        assert z_cursor.harness == .Codex
+        assert z_cursor.offset == zst_len
+        assert z_cursor.size == zst_len
+
+        let .Some(db_cursor) = store.cursors.get_cloned_str(db_path) else { assert false; return };
+        assert db_cursor.harness == .OpenCode
+        assert db_cursor.size == std.sys.Fs.stat(db_path)?.len
+
+        assert !store.cursors.contains_str(probe_path)
+        let .Some(c1) = agg_find_event(store.events.view_of(), .Claude, "m1:r1") else { assert false; return };
+        assert c1.model == "claude-sonnet-4-5"
+        assert c1.project == "/work/demo"
+        assert c1.tokens.input_tokens == 100
+        assert c1.tokens.output_tokens == 50
+        assert c1.tokens.cache_read_tokens == 300
+        let .Some(c2) = agg_find_event(store.events.view_of(), .Claude, "m2:r2") else { assert false; return };
+        assert c2.model == "claude-opus-4-6"
+        assert c2.tokens.input_tokens == 200
+        let .Some(z1) = agg_find_event(store.events.view_of(), .Codex, "sess-z:1050") else { assert false; return };
+        assert z1.model == "gpt-5-codex"
+        assert z1.project == "/work/codex"
+        assert z1.tokens.input_tokens == 600
+        assert z1.tokens.cache_read_tokens == 400
+        assert z1.tokens.output_tokens == 50
+        assert z1.tokens.reasoning_tokens == 10
+        let .Some(o1) = agg_find_event(store.events.view_of(), .OpenCode, "ses_live") else { assert false; return };
+        assert o1.project == "/work/oc"
+        assert o1.tokens.input_tokens == 100
+        assert o1.tokens.cache_read_tokens == 300
+        assert agg_find_event(store.events.view_of(), .Claude, "probe:pr") is .None
+
+        // Scanning creates no files and no SQLite sidecars.
+        assert agg_same_strs(agg_list_files(home).view_of(), files_before.view_of())
+        assert !std.sys.Fs.exists("${db_path}-wal")?
+        assert !std.sys.Fs.exists("${db_path}-shm")?
+
+        // Append one line to s1.jsonl and read only the new bytes.
+        let claude_line3 = r#"{"message":{"model":"claude-haiku-4-5","id":"m3","usage":{"input_tokens":10,"output_tokens":5}},"timestamp":"2026-01-05T03:04:05Z","cwd":"/work/demo","requestId":"r3"}"#;
+        agg_append_text(s1_path, "${claude_line3}\n")?;
+        let changed = Vec.new<str>();
+        changed.push(s1_path.clone());
+        let added = store.apply_changed_paths(changed.view_of(), .None);
+        assert added == 1
+        assert store.events.len() == 5
+        let s1_len_2 = s1_len + claude_line3.len() + 1;
+        let .Some(s1_cursor2) = store.cursors.get_cloned_str(s1_path) else { assert false; return };
+        assert s1_cursor2.offset == s1_len_2
+        assert s1_cursor2.size == s1_len_2
+        let .Some(c3) = agg_find_event(store.events.view_of(), .Claude, "m3:r3") else { assert false; return };
+        assert c3.model == "claude-haiku-4-5"
+        assert c3.tokens.input_tokens == 10
+        assert c3.tokens.output_tokens == 5
+        assert c3.date == date_from_timestamp_ms(parse_timestamp_ms("2026-01-05T03:04:05Z") ?? 0i64)
+        assert agg_count_event(store.events.view_of(), .Claude, "m1:r1") == 1
+        assert agg_count_event(store.events.view_of(), .Claude, "m2:r2") == 1
+        assert agg_count_event(store.events.view_of(), .Claude, "m3:r3") == 1
+
+        // Re-applying the same path with no changes reads nothing.
+        assert store.apply_changed_paths(changed.view_of(), .None) == 0
+        assert store.events.len() == 5
+        assert agg_same_strs(agg_list_files(home).view_of(), files_before.view_of())
+
+        // Refresh picks up a new file and newly appended bytes in one pass.
+        let claude_line4 = r#"{"message":{"model":"claude-sonnet-4-5","id":"m4","usage":{"input_tokens":7,"output_tokens":3}},"timestamp":"2026-01-06T03:04:05Z","cwd":"/work/demo","requestId":"r4"}"#;
+        let s2_path = std.path.join(claude_dir, "s2.jsonl");
+        std.sys.write_text(s2_path, "${claude_line4}\n")?;
+        let claude_line5 = r#"{"message":{"model":"claude-opus-4-6","id":"m5","usage":{"input_tokens":1,"output_tokens":1}},"timestamp":"2026-01-07T03:04:05Z","cwd":"/work/demo","requestId":"r5"}"#;
+        agg_append_text(s1_path, "${claude_line5}\n")?;
+        let files_pre_refresh = agg_list_files(home);
+        let refreshed = store.refresh_incremental(.None);
+        assert refreshed == 2
+        assert store.events.len() == 7
+        assert store.events_view().len() == 7
+        let .Some(s1_cursor3) = store.cursors.get_cloned_str(s1_path) else { assert false; return };
+        assert s1_cursor3.offset == s1_len_2 + claude_line5.len() + 1
+        let .Some(s2_cursor) = store.cursors.get_cloned_str(s2_path) else { assert false; return };
+        assert s2_cursor.offset == claude_line4.len() + 1
+        assert agg_find_event(store.events.view_of(), .Claude, "m4:r4") is .Some(_)
+        assert agg_find_event(store.events.view_of(), .Claude, "m5:r5") is .Some(_)
+        assert agg_count_event(store.events.view_of(), .Claude, "m1:r1") == 1
+        assert agg_count_event(store.events.view_of(), .Claude, "m3:r3") == 1
+        assert agg_count_event(store.events.view_of(), .Claude, "m4:r4") == 1
+        assert agg_count_event(store.events.view_of(), .Claude, "m5:r5") == 1
+        assert agg_same_strs(agg_list_files(home).view_of(), files_pre_refresh.view_of())
+
+        // A changed OpenCode database re-reads and deduplicates prior snapshots.
+        agg_exec_db(
+            db_path,
+            "INSERT INTO session_v2 VALUES ('ses_live2', '/work/oc', 'gpt-5-codex', 0.0, 5, 2, 0, 0, 0, 1767323100000, 1767323100000);",
+        )?;
+        let files_pre_db = agg_list_files(home);
+        let db_paths = Vec.new<str>();
+        db_paths.push(db_path.clone());
+        let db_added = store.apply_changed_paths(db_paths.view_of(), .None);
+        assert db_added == 2
+        assert store.events.len() == 8
+        assert agg_count_event(store.events.view_of(), .OpenCode, "ses_live") == 1
+        assert agg_count_event(store.events.view_of(), .OpenCode, "ses_live2") == 1
+        assert agg_count_event(store.events.view_of(), .Claude, "m1:r1") == 1
+        assert store.apply_changed_paths(db_paths.view_of(), .None) == 0
+        assert store.events.len() == 8
+        assert agg_same_strs(agg_list_files(home).view_of(), files_pre_db.view_of())
+        assert !std.sys.Fs.exists("${db_path}-wal")?
+        assert !std.sys.Fs.exists("${db_path}-shm")?
+
+        // A WAL path event re-reads the matching database file.
+        agg_exec_db(
+            db_path,
+            "INSERT INTO session_v2 VALUES ('ses_live3', '/work/oc', 'gpt-5-codex', 0.0, 4, 1, 0, 0, 0, 1767323200000, 1767323200000);",
+        )?;
+        let wal_path = "${db_path}-wal";
+        let wal_paths = Vec.new<str>();
+        wal_paths.push(wal_path.clone());
+        let wal_added = store.apply_changed_paths(wal_paths.view_of(), .None);
+        assert wal_added == 3
+        assert store.events.len() == 9
+        assert agg_count_event(store.events.view_of(), .OpenCode, "ses_live") == 1
+        assert agg_count_event(store.events.view_of(), .OpenCode, "ses_live2") == 1
+        assert agg_count_event(store.events.view_of(), .OpenCode, "ses_live3") == 1
+        assert store.refresh_incremental(.None) == 0
+        assert store.events.len() == 9
+
+        // Harness filter restricts scanning to matching roots only.
+        let codex_store = UsageStore.new(home);
+        provide { std.tasks.Tasks.Deterministic } {
+            let n = codex_store.scan_initial(.Some(.Codex));
+            assert n == 1
+        }
+        assert codex_store.events.len() == 1
+        assert codex_store.cursors.len() == 1
+        assert codex_store.cursors.contains_str(zst_path)
+        let .Some(zc) = agg_find_event(codex_store.events.view_of(), .Codex, "sess-z:1050") else { assert false; return };
+        assert zc.model == "gpt-5-codex"
+    }
+}

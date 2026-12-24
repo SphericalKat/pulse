@@ -1,0 +1,518 @@
+namespace pulse
+
+@derive(Eq, Show)
+pub struct FileCursor {
+    pub harness: HarnessKind,
+    pub offset: u64,
+    pub size: u64,
+    pub modified_ns: i64,
+    pub stream_state: StreamState,
+}
+
+@derive(Eq, Show)
+pub struct HarnessRoot {
+    pub harness: HarnessKind,
+    pub path: str,
+    pub is_sqlite_db: bool,
+}
+
+pub struct UsageStore {
+    pub home_dir: str,
+    pub roots: Vec<HarnessRoot>,
+    pub cursors: Map<str, FileCursor>,
+    pub events: Vec<UsageEvent>,
+}
+
+pub fn UsageStore.new(home_dir: str) -> UsageStore {
+    UsageStore {
+        home_dir: home_dir.clone(),
+        roots: Vec.new<HarnessRoot>(),
+        cursors: Map.new<str, FileCursor>(),
+        events: Vec.new<UsageEvent>(),
+    }
+}
+
+pub fn UsageStore.scan_initial(
+    mut store: UsageStore,
+    harness_filter: Option<HarnessKind>,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    if store.roots.len() == 0 {
+        store.roots = discover_harness_roots(store.home_dir);
+    }
+    let items = collect_scan_items(store, harness_filter);
+    let results = std.tasks.par_map_dynamic(items.view_of(), 4u64, { item => scan_item(item) });
+    let loaded: u64 = 0;
+    for res in move results {
+        let ScannedFile { harness, path, offset, size, modified_ns, stream_state, events } = move res;
+        store.cursors.insert(path, FileCursor { harness, offset, size, modified_ns, stream_state });
+        loaded = loaded + events.len();
+        for ev in move events {
+            store.events.push(move ev);
+        }
+    }
+    for i in 0..store.roots.len() {
+        let root = store.roots[i];
+        if root.is_sqlite_db && harness_allowed(harness_filter, root.harness) {
+            loaded = loaded + refresh_opencode_db(mut store, root.path);
+        }
+    }
+    loaded
+}
+
+pub fn UsageStore.apply_changed_paths(
+    mut store: UsageStore,
+    paths: [str],
+    harness_filter: Option<HarnessKind>,
+) -> u64 needs { std.sys.Fs } {
+    if store.roots.len() == 0 {
+        store.roots = discover_harness_roots(store.home_dir);
+    }
+    let added: u64 = 0;
+    let seen_db = Set.new<str>();
+    for i in 0..paths.len() {
+        let path = paths[i];
+        if path.len() == 0 || is_claude_probe_path(path) || path.ends_with(".lock") {
+            continue
+        }
+        let harness = match harness_for_path(store, path) {
+            .Some(h) => h,
+            .None => continue,
+        };
+        if !harness_allowed(harness_filter, harness) {
+            continue
+        }
+        if harness == .OpenCode {
+            let db_path = if path.ends_with("-wal") {
+                path[0..path.len() - 4].clone()
+            } else {
+                path.clone()
+            };
+            if !seen_db.insert(db_path.clone()) {
+                continue
+            }
+            added = added + refresh_opencode_db(mut store, db_path);
+            continue
+        }
+        let format = match path_format(path) {
+            .Some(f) => f,
+            .None => continue,
+        };
+        added = added + apply_file_change(mut store, harness, path, format);
+    }
+    added
+}
+
+pub fn UsageStore.refresh_incremental(
+    mut store: UsageStore,
+    harness_filter: Option<HarnessKind>,
+) -> u64 needs { std.sys.Fs } {
+    if store.roots.len() == 0 {
+        store.roots = discover_harness_roots(store.home_dir);
+    }
+    let paths = collect_refresh_paths(store, harness_filter);
+    store.apply_changed_paths(paths.view_of(), harness_filter)
+}
+
+pub fn UsageStore.events_view(store: UsageStore) -> [UsageEvent] {
+    store.events.view_of()
+}
+
+pub fn discover_harness_roots(home_dir: str) -> Vec<HarnessRoot> needs { std.sys.Fs } {
+    let roots = Vec.new<HarnessRoot>();
+    add_root_if_exists(mut roots, .Claude, std.path.join(home_dir, ".claude/projects"), false);
+    add_root_if_exists(mut roots, .Claude, std.path.join(home_dir, ".claude-personal/projects"), false);
+    add_root_if_exists(mut roots, .Codex, std.path.join(home_dir, ".codex/sessions"), false);
+    add_root_if_exists(mut roots, .OpenCode, std.path.join(home_dir, ".local/share/opencode/opencode.db"), true);
+    add_root_if_exists(mut roots, .Pi, std.path.join(home_dir, ".pi/agent/sessions"), false);
+    add_root_if_exists(mut roots, .Dsh, std.path.join(home_dir, ".dsh/sessions"), false);
+    roots
+}
+
+pub linear struct LiveWatcher {
+    priv inner: watch.Watch,
+}
+
+pub fn LiveWatcher.open(home_dir: str) -> Result<LiveWatcher, PulseError> needs { std.sys.Fs } {
+    let cfg = watch.Config.new();
+    cfg.ignore = ["ClaudeProbe", "*.lock"];
+    cfg.coalesce_ms = 100;
+    cfg.gitignore = false;
+    let inner = try {
+        watch.Watch.open(move cfg)?
+    } catch {
+        e => return .Err(PulseError.Io { path: home_dir.clone(), message: "$e" }),
+    };
+    let roots = discover_harness_roots(home_dir);
+    for i in 0..roots.len() {
+        let root = roots[i];
+        let dir = if root.is_sqlite_db {
+            match parent_dir(root.path) {
+                .Some(p) => p,
+                .None => continue,
+            }
+        } else {
+            root.path.clone()
+        };
+        let _ = inner.attach(dir);
+    }
+    .Ok(LiveWatcher { inner })
+}
+
+pub fn LiveWatcher.poll_paths(
+    mut lw: LiveWatcher,
+    wait_ms: u64,
+) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let batch = Vec.new<watch.Event>();
+    let count: u64 = try {
+        lw.inner.next_batch(mut batch, wait_ms)?
+    } catch {
+        std.sys.IoError { .. } => 0,
+    };
+    let paths = Vec.with_capacity(count);
+    for i in 0..batch.len() {
+        paths.push(batch[i].path.clone());
+    }
+    paths
+}
+
+pub fn LiveWatcher.close(move lw: LiveWatcher) needs { std.sys.Fs } {
+    let LiveWatcher { inner } = move lw;
+    watch.Watch.close(move inner);
+}
+
+@derive(Eq, Show, Copy)
+priv enum ScanFormat {
+    PlainJsonl,
+    ZstdJsonl,
+}
+
+priv struct ScanItem {
+    priv harness: HarnessKind,
+    priv path: str,
+    priv format: ScanFormat,
+}
+
+priv struct ScannedFile {
+    priv harness: HarnessKind,
+    priv path: str,
+    priv offset: u64,
+    priv size: u64,
+    priv modified_ns: i64,
+    priv stream_state: StreamState,
+    priv events: Vec<UsageEvent>,
+}
+
+priv fn parent_dir(path: str) -> Option<str> {
+    let parent: Option<str> = try {
+        Option.Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    };
+    parent
+}
+
+priv fn add_root_if_exists(
+    mut roots: Vec<HarnessRoot>,
+    harness: HarnessKind,
+    move path: str,
+    is_sqlite_db: bool,
+) needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+    if exists {
+        roots.push(HarnessRoot { harness, path, is_sqlite_db });
+    }
+}
+
+priv fn harness_allowed(filter: Option<HarnessKind>, harness: HarnessKind) -> bool {
+    match filter {
+        .Some(want) => harness == want,
+        .None => true,
+    }
+}
+
+priv fn path_format(path: str) -> Option<ScanFormat> {
+    if path.ends_with(".jsonl") {
+        .Some(.PlainJsonl)
+    } else if path.ends_with(".jsonl.zst") || path.ends_with(".zstd") {
+        .Some(.ZstdJsonl)
+    } else {
+        .None
+    }
+}
+
+priv fn collect_scan_items(store: UsageStore, harness_filter: Option<HarnessKind>) -> Vec<ScanItem> needs { std.sys.Fs } {
+    let items = Vec.new<ScanItem>();
+    for i in 0..store.roots.len() {
+        let root = store.roots[i];
+        if root.is_sqlite_db || !harness_allowed(harness_filter, root.harness) {
+            continue
+        }
+        let files = Vec.new<str>();
+        collect_root_files(root.path, mut files);
+        for j in 0..files.len() {
+            let path = files[j];
+            if path_format(path) is .Some(format) {
+                items.push(ScanItem { harness: root.harness, path: path.clone(), format });
+            }
+        }
+    }
+    items
+}
+
+priv fn collect_refresh_paths(store: UsageStore, harness_filter: Option<HarnessKind>) -> Vec<str> needs { std.sys.Fs } {
+    let paths = Vec.new<str>();
+    for i in 0..store.roots.len() {
+        let root = store.roots[i];
+        if !harness_allowed(harness_filter, root.harness) {
+            continue
+        }
+        if root.is_sqlite_db {
+            paths.push(root.path.clone());
+        } else {
+            collect_root_files(root.path, mut paths);
+        }
+    }
+    paths
+}
+
+priv fn collect_root_files(root_path: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let opts = walk.Options.new([root_path.clone()]);
+    opts.hidden = true;
+    opts.no_ignore = true;
+    opts.gitignore = walk.GitIgnorePolicy.Never;
+    opts.enter_git = false;
+    opts.sorted = true;
+    opts.max_depth = 0;
+    let w = walk.Walk.new(opts);
+    while w.next() is .Some(entry) {
+        if entry.kind is .File && !is_claude_probe_path(entry.path) && !entry.path.ends_with(".lock") {
+            if path_format(entry.path) is .Some(_) {
+                out.push(entry.path.clone());
+            }
+        }
+    }
+}
+
+priv fn scan_item(item: ScanItem) -> ScannedFile needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(item.path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    };
+    let events = Vec.new<UsageEvent>();
+    let state = StreamState.new();
+    let offset: u64 = 0;
+    let size: u64 = 0;
+    let modified_ns: i64 = 0;
+    if stat is .Some(st) {
+        size = st.len;
+        modified_ns = st.modified.ns;
+        match item.format {
+            .PlainJsonl => {
+                offset = read_jsonl_file_from(item.harness, item.path, 0, mut state, mut events);
+            },
+            .ZstdJsonl => {
+                read_zstd_jsonl_file(item.harness, item.path, mut events);
+                offset = st.len;
+            },
+        }
+    }
+    ScannedFile {
+        harness: item.harness,
+        path: item.path.clone(),
+        offset,
+        size,
+        modified_ns,
+        stream_state: state,
+        events,
+    }
+}
+
+priv fn is_under_root(path: str, root_path: str) -> bool {
+    if path.len() <= root_path.len() {
+        return false
+    }
+    if !path.starts_with(root_path) {
+        return false
+    }
+    let sep = path.byte(root_path.len());
+    sep == 47 || sep == 92
+}
+
+priv fn is_db_or_wal(path: str, db_path: str) -> bool {
+    if path == db_path {
+        return true
+    }
+    path.len() == db_path.len() + 4 && path.starts_with(db_path) && path.ends_with("-wal")
+}
+
+priv fn harness_for_path(store: UsageStore, path: str) -> Option<HarnessKind> {
+    for i in 0..store.roots.len() {
+        let root = store.roots[i];
+        if root.is_sqlite_db {
+            if is_db_or_wal(path, root.path) {
+                return .Some(root.harness)
+            }
+        } else if is_under_root(path, root.path) {
+            return .Some(root.harness)
+        }
+    }
+    .None
+}
+
+priv fn apply_file_change(
+    mut store: UsageStore,
+    harness: HarnessKind,
+    path: str,
+    format: ScanFormat,
+) -> u64 needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    };
+    let .Some(st) = stat else { return 0 };
+    if st.kind != .File {
+        return 0
+    }
+    match format {
+        .PlainJsonl => apply_plain_change(mut store, harness, path, st.len, st.modified.ns),
+        .ZstdJsonl => apply_zstd_change(mut store, harness, path, st.len, st.modified.ns),
+    }
+}
+
+priv fn apply_plain_change(
+    mut store: UsageStore,
+    harness: HarnessKind,
+    path: str,
+    size: u64,
+    modified_ns: i64,
+) -> u64 needs { std.sys.Fs } {
+    let cur = match store.cursors.get_cloned_str(path) {
+        .Some(c) => c,
+        .None => FileCursor {
+            harness,
+            offset: 0,
+            size: 0,
+            modified_ns: 0,
+            stream_state: StreamState.new(),
+        },
+    };
+    if cur.size == size && cur.modified_ns == modified_ns {
+        return 0
+    }
+    let out = Vec.new<UsageEvent>();
+    let new_offset = read_jsonl_file_from(harness, path, cur.offset, mut cur.stream_state, mut out);
+    let updated = FileCursor {
+        harness,
+        offset: new_offset,
+        size,
+        modified_ns,
+        stream_state: cur.stream_state,
+    };
+    store.cursors.insert(path.clone(), updated);
+    let count = out.len();
+    for ev in move out {
+        store.events.push(move ev);
+    }
+    count
+}
+
+priv fn apply_zstd_change(
+    mut store: UsageStore,
+    harness: HarnessKind,
+    path: str,
+    size: u64,
+    modified_ns: i64,
+) -> u64 needs { std.sys.Fs } {
+    let unchanged = match store.cursors.get_view_str(path) {
+        .Some(c) => c.size == size && c.modified_ns == modified_ns,
+        .None => false,
+    };
+    if unchanged {
+        return 0
+    }
+    let out = Vec.new<UsageEvent>();
+    read_zstd_jsonl_file(harness, path, mut out);
+    let count = out.len();
+    store.cursors.insert(path.clone(), FileCursor {
+        harness,
+        offset: size,
+        size,
+        modified_ns,
+        stream_state: StreamState.new(),
+    });
+    for ev in move out {
+        store.events.push(move ev);
+    }
+    count
+}
+
+priv fn refresh_opencode_db(mut store: UsageStore, db_path: str) -> u64 needs { std.sys.Fs } {
+    let db_stat: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(db_path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    };
+    let .Some(db_st) = db_stat else { return 0 };
+    let wal_path = "${db_path}-wal";
+    let wal_stat: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(wal_path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    };
+    let db_changed = match store.cursors.get_view_str(db_path) {
+        .Some(c) => c.size != db_st.len || c.modified_ns != db_st.modified.ns,
+        .None => true,
+    };
+    let wal_changed = match wal_stat {
+        .Some(ws) => match store.cursors.get_view_str(wal_path) {
+            .Some(c) => c.size != ws.len || c.modified_ns != ws.modified.ns,
+            .None => true,
+        },
+        .None => match store.cursors.get_view_str(wal_path) {
+            .Some(c) => c.size != 0 || c.modified_ns != 0,
+            .None => false,
+        },
+    };
+    if !db_changed && !wal_changed {
+        return 0
+    }
+    let out = Vec.new<UsageEvent>();
+    read_opencode_db(db_path, mut out);
+    let count = out.len();
+    store.cursors.insert(db_path.clone(), FileCursor {
+        harness: .OpenCode,
+        offset: db_st.len,
+        size: db_st.len,
+        modified_ns: db_st.modified.ns,
+        stream_state: StreamState.new(),
+    });
+    let wal_cursor = match wal_stat {
+        .Some(ws) => FileCursor {
+            harness: .OpenCode,
+            offset: ws.len,
+            size: ws.len,
+            modified_ns: ws.modified.ns,
+            stream_state: StreamState.new(),
+        },
+        .None => FileCursor {
+            harness: .OpenCode,
+            offset: 0,
+            size: 0,
+            modified_ns: 0,
+            stream_state: StreamState.new(),
+        },
+    };
+    store.cursors.insert(wal_path, wal_cursor);
+    for ev in move out {
+        store.events.push(move ev);
+    }
+    let merged = deduplicate_events(store.events.view_of());
+    store.events = merged;
+    count
+}

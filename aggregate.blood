@@ -1,0 +1,173 @@
+namespace pulse
+
+pub fn deduplicate_events(events: [UsageEvent]) -> Vec<UsageEvent> {
+    let seen = Set.new<str>();
+    let kept = Vec.with_capacity(events.len());
+    let i = events.len();
+    while i > 0 {
+        i = i - 1;
+        let ev = events[i];
+        if ev.dedup_id.len() == 0 {
+            kept.push(ev.clone());
+        } else {
+            let key = dedup_key(ev.harness, ev.dedup_id);
+            if seen.insert(move key) {
+                kept.push(ev.clone());
+            }
+        }
+    }
+    kept.reverse();
+    kept
+}
+
+pub fn matches_filter(ev: UsageEvent, filter: UsageFilter) -> bool {
+    if filter.harness is .Some(want) {
+        if ev.harness != want {
+            return false
+        }
+    }
+    if filter.since is .Some(since) {
+        if since.len() > 0 && (ev.date.len() == 0 || ev.date < since) {
+            return false
+        }
+    }
+    if filter.until is .Some(until) {
+        if until.len() > 0 && (ev.date.len() == 0 || ev.date > until) {
+            return false
+        }
+    }
+    if filter.project_substr is .Some(sub) {
+        if !contains_fold(ev.project, sub) {
+            return false
+        }
+    }
+    if filter.model_substr is .Some(sub) {
+        if sub.len() > 0
+            && !contains_fold(ev.model, sub)
+            && !contains_fold(normalize_model_name(ev.model), sub) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn summarize(events: [UsageEvent], filter: UsageFilter, group_by: GroupBy) -> UsageSummary {
+    let unique = deduplicate_events(events);
+    let accs = Vec.new<BucketAcc>();
+    let index = Map.new<str, u64>();
+    let total_detail = TokenCounts.zero();
+    let total_events: u64 = 0;
+    let total_cost: f64 = 0.0;
+    for i in 0..unique.len() {
+        let ev = unique[i];
+        if !matches_filter(ev, filter) {
+            continue
+        }
+        let key = bucket_key(ev, group_by);
+        let model_name = normalize_model_name(ev.model);
+        match index.get_cloned_str(key) {
+            .Some(at) => {
+                accs[at].event_count = accs[at].event_count + 1;
+                accs[at].tokens = TokenCounts.add(accs[at].tokens, ev.tokens);
+                accs[at].cost_usd = accs[at].cost_usd + ev.cost_usd;
+                let _ = accs[at].models.insert(model_name);
+            },
+            .None => {
+                let at = accs.len();
+                let models = Set.new<str>();
+                let _ = models.insert(model_name);
+                accs.push(BucketAcc {
+                    key: key.clone(),
+                    event_count: 1,
+                    tokens: ev.tokens,
+                    cost_usd: ev.cost_usd,
+                    models,
+                });
+                index.insert(move key, at);
+            },
+        }
+        total_detail = TokenCounts.add(total_detail, ev.tokens);
+        total_events = total_events + 1;
+        total_cost = total_cost + ev.cost_usd;
+    }
+    let rows = Vec.with_capacity(accs.len());
+    for i in 0..accs.len() {
+        let acc = accs[i];
+        let models = acc.models.items();
+        models.sort_by({ (a, b) -> std.Ordering => std.text.cmp(a, b) });
+        rows.push(BucketRow {
+            key: acc.key.clone(),
+            event_count: acc.event_count,
+            tokens: acc.tokens,
+            total_tokens: TokenCounts.total(acc.tokens),
+            cache_hit_pct: TokenCounts.cache_hit_pct(acc.tokens),
+            cost_usd: acc.cost_usd,
+            models,
+        });
+    }
+    rows.sort_by({ (a, b) -> std.Ordering => compare_rows(a, b, group_by) });
+    UsageSummary {
+        group_by,
+        rows,
+        total_events,
+        total_tokens_detail: total_detail,
+        total_tokens: TokenCounts.total(total_detail),
+        total_cache_hit_pct: TokenCounts.cache_hit_pct(total_detail),
+        total_cost_usd: total_cost,
+    }
+}
+
+priv struct BucketAcc {
+    priv key: str,
+    priv event_count: u64,
+    priv tokens: TokenCounts,
+    priv cost_usd: f64,
+    priv models: Set<str>,
+}
+
+priv fn dedup_key(harness: HarnessKind, dedup_id: str) -> str {
+    "${harness.label()}:$dedup_id"
+}
+
+priv fn contains_fold(haystack: str, needle: str) -> bool {
+    if needle.len() == 0 {
+        return true
+    }
+    try {
+        std.text.find_fold_from(haystack, needle, 0)?;
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+priv fn bucket_key(ev: UsageEvent, group_by: GroupBy) -> str {
+    match group_by {
+        .Daily => if ev.date.len() > 0 { ev.date.clone() } else { "unknown" },
+        .Monthly => month_from_date(ev.date),
+        .Model => normalize_model_name(ev.model),
+        .Project => if ev.project.len() > 0 { ev.project.clone() } else { "unknown" },
+        .Harness => ev.harness.label(),
+    }
+}
+
+priv fn compare_rows(a: BucketRow, b: BucketRow, group_by: GroupBy) -> std.Ordering {
+    match group_by {
+        .Daily | .Monthly => std.text.cmp(b.key, a.key),
+        .Model | .Project | .Harness => {
+            if a.cost_usd > b.cost_usd {
+                return .Less
+            }
+            if a.cost_usd < b.cost_usd {
+                return .Greater
+            }
+            if a.total_tokens > b.total_tokens {
+                return .Less
+            }
+            if a.total_tokens < b.total_tokens {
+                return .Greater
+            }
+            std.text.cmp(a.key, b.key)
+        },
+    }
+}
